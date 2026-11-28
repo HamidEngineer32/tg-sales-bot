@@ -3,6 +3,7 @@
 #   bash install.sh               install, or repair an existing install
 #   bash install.sh update        pull the latest code and restart
 #   bash install.sh reconfigure   answer the setup questions again (rewrites .env)
+#   bash install.sh webapp        set up the Mini App (the customer page behind the bot's Open button)
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -143,6 +144,8 @@ configure() {
 
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
+    local webapp_lines=""  # keep the Mini App settings made with "bash install.sh webapp"
+    [[ -f $ENV_FILE ]] && webapp_lines=$(grep -E '^WEBAPP_' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF
@@ -168,10 +171,114 @@ DB_PATH=$APP_DIR/data/bot.db
 REMINDER_HOURS=6
 BACKUP_HOURS=24
 EOF
+        if [[ -n $webapp_lines ]]; then printf '%s\n' "$webapp_lines" >>"$ENV_FILE"; fi
     )
     chown "root:$RUN_USER" "$ENV_FILE"
     chmod 640 "$ENV_FILE"
     green "saved $ENV_FILE"
+}
+
+# env_value KEY: the value of KEY in .env, without quotes
+env_value() {
+    [[ -f $ENV_FILE ]] || return 0
+    local line
+    line=$(grep -E "^$1=" "$ENV_FILE" | tail -n1) || return 0
+    line=${line#*=}
+    line=${line#\"}
+    printf '%s' "${line%\"}"
+}
+
+# set_env KEY VALUE: replace or add a line in .env, keeping the file's owner and mode
+set_env() {
+    local tmp
+    tmp=$(mktemp)
+    grep -vE "^$1=" "$ENV_FILE" >"$tmp" || true
+    printf '%s=%s\n' "$1" "$2" >>"$tmp"
+    cat "$tmp" >"$ENV_FILE"
+    rm -f "$tmp"
+}
+
+port_in_use() {
+    ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .
+}
+
+setup_webapp() {
+    [[ -f $ENV_FILE ]] || die "install the bot first: bash install.sh"
+    command -v openssl >/dev/null || die "openssl is missing: apt-get install -y openssl"
+    echo
+    green "Mini App: the customer page behind the bot's Open button."
+    echo "It needs a domain or subdomain on Cloudflare with the orange cloud on, e.g. app.example.com,"
+    echo "and a Cloudflare origin certificate (PEM) that covers it."
+    echo
+
+    local current domain port cert key
+    current=$(env_value WEBAPP_URL)
+    current=${current#https://}
+    ask domain "Mini App domain, e.g. app.example.com" "${current%%/*}"
+    domain=${domain#https://}
+    domain=${domain%%/*}
+    [[ $domain =~ ^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "not a domain name: $domain"
+
+    current=$(env_value WEBAPP_PORT)
+    ask port "Port for the Mini App web server (above 1024, not used by anything else)" "${current:-2087}"
+    if ! [[ $port =~ ^[0-9]+$ ]] || ((port <= 1024 || port > 65535)); then
+        die "pick a port between 1025 and 65535"
+    fi
+    if port_in_use "$port" && [[ $port != "$(env_value WEBAPP_PORT)" ]]; then
+        die "port $port is already in use. Pick another one."
+    fi
+
+    local cert_default="" key_default=""
+    if [[ -f /root/cert/cf/origin.pem && -f /root/cert/cf/origin.key ]]; then
+        cert_default=/root/cert/cf/origin.pem
+        key_default=/root/cert/cf/origin.key
+    fi
+    ask cert "Origin certificate file (PEM)" "$cert_default"
+    ask key "Its private key file" "$key_default"
+    [[ -r $cert && -r $key ]] || die "cannot read $cert or $key"
+    openssl x509 -in "$cert" -noout -checkhost "$domain" 2>/dev/null | grep -q "does match" ||
+        die "the certificate in $cert does not cover $domain"
+    [[ $(openssl x509 -in "$cert" -noout -pubkey | sha256sum) == $(openssl pkey -in "$key" -pubout | sha256sum) ]] ||
+        die "$key is not the private key of $cert"
+
+    # The bot runs as $RUN_USER and cannot read root's files: give it its own copy.
+    ensure_user
+    local tls_dir="$APP_DIR/data/tls"
+    install -d -m 700 -o "$RUN_USER" -g "$RUN_USER" "$tls_dir"
+    install -m 644 -o "$RUN_USER" -g "$RUN_USER" "$cert" "$tls_dir/cert.pem"
+    install -m 600 -o "$RUN_USER" -g "$RUN_USER" "$key" "$tls_dir/key.pem"
+
+    set_env WEBAPP_URL "https://$domain/"
+    set_env WEBAPP_PORT "$port"
+    set_env WEBAPP_HOST "0.0.0.0"
+    set_env WEBAPP_CERT "$tls_dir/cert.pem"
+    set_env WEBAPP_KEY "$tls_dir/key.pem"
+    green "saved the Mini App settings in $ENV_FILE"
+
+    restart_and_check
+    local tries
+    for tries in 1 2 3 4 5; do
+        if curl -sk --max-time 5 "https://127.0.0.1:$port/healthz" | grep -q ok; then
+            break
+        fi
+        if ((tries == 5)); then
+            red "the Mini App web server does not answer on port $port. Last log lines:"
+            journalctl -u "$SERVICE" -n 30 --no-pager | grep -iE 'mini app|error|port' || true
+            exit 1
+        fi
+        sleep 2
+    done
+    green "the Mini App web server is running on port $port."
+    cat <<EOF
+
+Finish the setup in Cloudflare and Telegram:
+  1. Cloudflare > DNS: add an A record for $domain pointing to this server, Proxy status: Proxied.
+  2. Cloudflare > Rules > Origin Rules: when Hostname equals $domain, rewrite the destination port to $port.
+  3. Firewall: open port $port to Cloudflare's IP ranges only (https://www.cloudflare.com/ips/).
+  4. @BotFather > /mybots > your bot > Bot Settings > Configure Mini App > Enable Mini App,
+     and send https://$domain/
+The bot has already set its menu button (next to the message box) to open the Mini App.
+EOF
 }
 
 write_service() {
@@ -235,8 +342,11 @@ main() {
         configure
         restart_and_check
         ;;
+    webapp)
+        setup_webapp
+        ;;
     *)
-        die "usage: bash install.sh [install|update|reconfigure]"
+        die "usage: bash install.sh [install|update|reconfigure|webapp]"
         ;;
     esac
 }

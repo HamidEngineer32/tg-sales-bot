@@ -5,16 +5,20 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 import sqlite3
 import time
 
 from telegram import (
+    Bot,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
+    MenuButtonWebApp,
     Message,
     ReplyKeyboardMarkup,
     Update,
+    WebAppInfo,
 )
 from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
@@ -33,10 +37,13 @@ from .db import DB
 from .logic import Shop, ShopError, apply_discount, reminder_reason
 from .panel import Panel, PanelError
 from .utils import en_digits, fa, qr_png
+from .webapp import MiniApp
 
 log = logging.getLogger(__name__)
 HTML = ParseMode.HTML
 Ctx = ContextTypes.DEFAULT_TYPE
+# /start payloads the Mini App uses to hand a purchase over to the chat
+DEEP_LINK = re.compile(r"(buy_\d+|renew_\d+(_\d+)?|trial)")
 
 
 def inline(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -49,6 +56,8 @@ class SalesBot:
         self.db = db
         self.shop = shop
         self.panel = panel
+        self.application: Application | None = None
+        self.miniapp = MiniApp(self) if cfg.webapp_port else None
         self._tasks: list[asyncio.Task] = []
 
     # ---- setup -------------------------------------------------------------
@@ -90,6 +99,7 @@ class SalesBot:
             )
         )
         app.add_error_handler(self.on_error)
+        self.application = app
         return app
 
     async def _post_init(self, app: Application) -> None:
@@ -97,10 +107,29 @@ class SalesBot:
         if self.cfg.backup_hours > 0:
             self._tasks.append(asyncio.create_task(self._backup_loop(app)))
         log.info("bot @%s started; admins=%s", app.bot.username, sorted(self.cfg.admin_ids))
+        if self.miniapp:
+            await self._start_miniapp(app.bot)
+
+    async def _start_miniapp(self, bot: Bot) -> None:
+        # A broken Mini App must not take the shop down with it: log the problem and keep selling.
+        try:
+            await self.miniapp.start(bot)
+        except Exception:
+            log.exception("the Mini App web server did not start on port %s", self.cfg.webapp_port)
+            return
+        log.info("Mini App web server listening on port %s", self.cfg.webapp_port)
+        if not self.cfg.webapp_url:
+            return
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(T.MENU_BUTTON, WebAppInfo(self.cfg.webapp_url)))
+        except TelegramError as exc:
+            log.warning("could not set the menu button to the Mini App: %s", exc)
 
     async def _post_shutdown(self, app: Application) -> None:
         for task in self._tasks:
             task.cancel()
+        if self.miniapp:
+            await self.miniapp.stop()
         await self.panel.close()
 
     async def on_error(self, update: object, context: Ctx) -> None:
@@ -127,11 +156,11 @@ class SalesBot:
         if user:
             self.db.upsert_user(user.id, user.username, user.first_name)
 
-    async def _is_member(self, context: Ctx, tg_id: int) -> bool:
+    async def _is_member(self, bot: Bot, tg_id: int) -> bool:
         if not self.cfg.channel or self.cfg.is_admin(tg_id):
             return True
         try:
-            member = await context.bot.get_chat_member(self.cfg.channel, tg_id)
+            member = await bot.get_chat_member(self.cfg.channel, tg_id)
         except TelegramError as exc:
             log.warning("channel check failed (is the bot an admin of %s?): %s", self.cfg.channel, exc)
             return True
@@ -139,15 +168,24 @@ class SalesBot:
             return True
         return member.status == ChatMemberStatus.RESTRICTED and bool(getattr(member, "is_member", False))
 
-    async def _require_member(self, update: Update, context: Ctx) -> bool:
-        if await self._is_member(context, update.effective_user.id):
-            return True
+    async def _send_join_prompt(self, bot: Bot, chat_id: int) -> None:
         rows = []
         if self.cfg.channel_link:
             rows.append([InlineKeyboardButton("📢 عضویت در کانال", url=self.cfg.channel_link)])
         rows.append([InlineKeyboardButton("✅ عضو شدم", callback_data="join")])
-        await update.effective_message.reply_text(T.JOIN_REQUIRED, reply_markup=InlineKeyboardMarkup(rows))
+        await bot.send_message(chat_id, T.JOIN_REQUIRED, reply_markup=InlineKeyboardMarkup(rows))
+
+    async def _require_member(self, update: Update, context: Ctx) -> bool:
+        if await self._is_member(context.bot, update.effective_user.id):
+            return True
+        await self._send_join_prompt(context.bot, update.effective_user.id)
         return False
+
+    def _app_button(self, text: str = T.BTN_OPEN_APP) -> InlineKeyboardButton | None:
+        """A button that opens the Mini App, if it is set up."""
+        if not self.cfg.webapp_url:
+            return None
+        return InlineKeyboardButton(text, web_app=WebAppInfo(self.cfg.webapp_url))
 
     def _order_buttons(self, order: sqlite3.Row) -> InlineKeyboardMarkup:
         rows = []
@@ -156,10 +194,12 @@ class SalesBot:
         rows.append([("💳 پرداخت", f"pay:{order['id']}"), ("❌ انصراف", f"cancel:{order['id']}")])
         return inline(rows)
 
-    async def _send_link(self, context: Ctx, chat_id: int, service: sqlite3.Row, text: str) -> None:
-        await context.bot.send_message(chat_id, text, parse_mode=HTML, disable_web_page_preview=True)
+    async def _send_link(self, bot: Bot, chat_id: int, service: sqlite3.Row, text: str) -> None:
+        app_button = self._app_button()
+        markup = InlineKeyboardMarkup([[app_button]]) if app_button else None
+        await bot.send_message(chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
         try:
-            await context.bot.send_photo(chat_id, qr_png(self.shop.sub_link(service)), caption=T.QR_CAPTION)
+            await bot.send_photo(chat_id, qr_png(self.shop.sub_link(service)), caption=T.QR_CAPTION)
         except Exception:  # the link was already sent; a missing QR is not worth failing the delivery
             log.exception("could not send QR code")
 
@@ -175,16 +215,34 @@ class SalesBot:
     async def start(self, update: Update, context: Ctx) -> None:
         user = update.effective_user
         is_new = self.db.upsert_user(user.id, user.username, user.first_name)
-        if is_new and context.args:
-            arg = context.args[0]
-            if arg.startswith("ref_") and arg[4:].isdigit():
-                self.db.add_referral(int(arg[4:]), user.id)
+        arg = context.args[0] if context.args else ""
+        if is_new and arg.startswith("ref_") and arg[4:].isdigit():
+            self.db.add_referral(int(arg[4:]), user.id)
+        action = arg if DEEP_LINK.fullmatch(arg) else ""
         context.user_data.clear()
-        if not await self._require_member(update, context):
+        if not await self._is_member(context.bot, user.id):
+            if action:
+                context.user_data["after_join"] = action  # carried out once the user has joined
+            await self._send_join_prompt(context.bot, user.id)
             return
-        await update.effective_message.reply_text(
-            T.welcome(self.cfg.brand), parse_mode=HTML, reply_markup=self.main_menu(user.id)
-        )
+        if is_new or not action:
+            await update.effective_message.reply_text(
+                T.welcome(self.cfg.brand), parse_mode=HTML, reply_markup=self.main_menu(user.id)
+            )
+        if action:
+            await self._run_deep_link(context.bot, user.id, action)
+
+    async def _run_deep_link(self, bot: Bot, user_id: int, action: str) -> None:
+        """Continue in the chat what the user started in the Mini App (see DEEP_LINK)."""
+        kind, *numbers = action.split("_")
+        if kind == "trial":
+            await self._give_trial(bot, user_id)
+        elif kind == "buy":
+            await self._order_in_chat(bot, user_id, int(numbers[0]), None)
+        elif kind == "renew" and len(numbers) == 2:
+            await self._order_in_chat(bot, user_id, int(numbers[1]), int(numbers[0]))
+        elif kind == "renew":
+            await self._send_renew_choices(bot, user_id, int(numbers[0]))
 
     async def cmd_cancel(self, update: Update, context: Ctx) -> None:
         context.user_data.clear()
@@ -271,24 +329,39 @@ class SalesBot:
             buttons = [("🔗 لینک اشتراک", f"svc:{service['id']}:link")]
             if not service["is_trial"]:
                 buttons.append(("🔄 تمدید", f"svc:{service['id']}:renew"))
-            await update.effective_message.reply_text(text, parse_mode=HTML, reply_markup=inline([buttons]))
+            markup = inline([buttons])
+            app_button = self._app_button()
+            if app_button:
+                markup = InlineKeyboardMarkup([*markup.inline_keyboard, [app_button]])
+            await update.effective_message.reply_text(text, parse_mode=HTML, reply_markup=markup)
 
     async def trial(self, update: Update, context: Ctx) -> None:
+        await self._give_trial(context.bot, update.effective_user.id)
+
+    async def _give_trial(self, bot: Bot, user_id: int, tell_errors: bool = True) -> tuple[bool, str]:
+        """Create the user's free trial and send its link. Returns (created, reason if not)."""
         if not self.cfg.trial_enabled:
-            await update.effective_message.reply_text(T.TRIAL_DISABLED)
-            return
-        user_id = update.effective_user.id
-        try:
-            service = await self.shop.create_trial(user_id)
-        except ShopError as exc:
-            await update.effective_message.reply_text(str(exc))
-            return
-        except PanelError as exc:
-            log.error("trial for %s failed: %s", user_id, exc)
-            await update.effective_message.reply_text(T.TEMP_ERROR)
-            return
-        text = T.service_ready(None, self.shop.sub_link(service), False, self.cfg.trial_gb, self.cfg.trial_days)
-        await self._send_link(context, user_id, service, text)
+            reason = T.TRIAL_DISABLED
+        else:
+            try:
+                service = await self.shop.create_trial(user_id)
+            except ShopError as exc:
+                reason = str(exc)
+            except PanelError as exc:
+                log.error("trial for %s failed: %s", user_id, exc)
+                reason = T.TEMP_ERROR
+            else:
+                text = T.service_ready(None, self.shop.sub_link(service), False, self.cfg.trial_gb, self.cfg.trial_days)
+                try:
+                    await self._send_link(bot, user_id, service, text)
+                except Forbidden:
+                    self.db.mark_blocked(user_id)
+                except TelegramError as exc:  # the trial exists either way; "my subscriptions" shows it
+                    log.warning("could not send the trial of %s: %s", user_id, exc)
+                return True, ""
+        if tell_errors:
+            await bot.send_message(user_id, reason)
+        return False, reason
 
     async def referral(self, update: Update, context: Ctx) -> None:
         user_id = update.effective_user.id
@@ -341,29 +414,71 @@ class SalesBot:
 
     async def _cb_join(self, update: Update, context: Ctx) -> None:
         query = update.callback_query
-        if not await self._is_member(context, query.from_user.id):
+        if not await self._is_member(context.bot, query.from_user.id):
             await query.answer(T.NOT_JOINED_YET, show_alert=True)
             return
         await query.answer("✅")
         await query.message.reply_text(
             T.welcome(self.cfg.brand), parse_mode=HTML, reply_markup=self.main_menu(query.from_user.id)
         )
+        action = context.user_data.pop("after_join", "")
+        if action:
+            await self._run_deep_link(context.bot, query.from_user.id, action)
+
+    # ---- orders ------------------------------------------------------------
+    def _order_problem(self, user_id: int, plan_id: int, service_id: int | None) -> str | None:
+        """Why this order can't be placed, or None."""
+        if service_id is not None:
+            service = self._own_service(service_id, user_id)
+            if service is None or service["is_trial"]:
+                return T.NOT_YOURS
+        plan = self.db.get_plan(plan_id)
+        if plan is None or not plan["active"]:
+            return T.PLAN_GONE
+        return None
+
+    def _create_order(self, user_id: int, plan_id: int, service_id: int | None) -> sqlite3.Row:
+        plan = self.db.get_plan(plan_id)
+        kind = "new" if service_id is None else "renew"
+        return self.db.get_order(self.db.create_order(user_id, plan_id, kind, int(plan["price"]), service_id))
+
+    async def _post_order(self, bot: Bot, chat_id: int, order: sqlite3.Row) -> None:
+        plan = self.db.get_plan(order["plan_id"])
+        await bot.send_message(
+            chat_id, T.order_summary(order, plan), parse_mode=HTML, reply_markup=self._order_buttons(order)
+        )
+
+    async def _order_in_chat(self, bot: Bot, user_id: int, plan_id: int, service_id: int | None) -> None:
+        problem = self._order_problem(user_id, plan_id, service_id)
+        if problem:
+            await bot.send_message(user_id, problem)
+            return
+        await self._post_order(bot, user_id, self._create_order(user_id, plan_id, service_id))
+
+    async def _send_renew_choices(self, bot: Bot, chat_id: int, service_id: int) -> None:
+        service = self._own_service(service_id, chat_id)
+        if service is None or service["is_trial"]:
+            await bot.send_message(chat_id, T.NOT_YOURS)
+            return
+        plans = self.db.list_plans()
+        if not plans:
+            await bot.send_message(chat_id, T.NO_PLANS)
+            return
+        rows = [[(T.plan_button(p), f"renew:{service_id}:{p['id']}")] for p in plans]
+        await bot.send_message(chat_id, T.CHOOSE_RENEW_PLAN, reply_markup=inline(rows))
 
     async def _cb_buy(self, update: Update, context: Ctx, plan_id: int) -> None:
         query = update.callback_query
         if not await self._require_member(update, context):
             await query.answer()
             return
-        plan = self.db.get_plan(plan_id)
-        if plan is None or not plan["active"]:
-            await query.answer(T.PLAN_GONE, show_alert=True)
+        problem = self._order_problem(query.from_user.id, plan_id, None)
+        if problem:
+            await query.answer(problem, show_alert=True)
             return
-        order_id = self.db.create_order(query.from_user.id, plan_id, "new", int(plan["price"]))
-        order = self.db.get_order(order_id)
+        order = self._create_order(query.from_user.id, plan_id, None)
         await query.answer()
-        await query.message.reply_text(
-            T.order_summary(order, plan), parse_mode=HTML, reply_markup=self._order_buttons(order)
-        )
+        await self._post_order(context.bot, query.message.chat_id, order)
 
     async def _cb_service(self, update: Update, context: Ctx, service_id: int, what: str) -> None:
         query = update.callback_query
@@ -375,31 +490,19 @@ class SalesBot:
         if what == "link":
             link = self.shop.sub_link(service)
             text = f"🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(link)}</code>"
-            await self._send_link(context, query.from_user.id, service, text)
+            await self._send_link(context.bot, query.from_user.id, service, text)
         elif what == "renew" and not service["is_trial"]:
-            plans = self.db.list_plans()
-            if not plans:
-                await query.message.reply_text(T.NO_PLANS)
-                return
-            rows = [[(T.plan_button(p), f"renew:{service_id}:{p['id']}")] for p in plans]
-            await query.message.reply_text(T.CHOOSE_RENEW_PLAN, reply_markup=inline(rows))
+            await self._send_renew_choices(context.bot, query.from_user.id, service_id)
 
     async def _cb_renew(self, update: Update, context: Ctx, service_id: int, plan_id: int) -> None:
         query = update.callback_query
-        service = self._own_service(service_id, query.from_user.id)
-        plan = self.db.get_plan(plan_id)
-        if service is None or service["is_trial"]:
-            await query.answer(T.NOT_YOURS, show_alert=True)
+        problem = self._order_problem(query.from_user.id, plan_id, service_id)
+        if problem:
+            await query.answer(problem, show_alert=True)
             return
-        if plan is None or not plan["active"]:
-            await query.answer(T.PLAN_GONE, show_alert=True)
-            return
-        order_id = self.db.create_order(query.from_user.id, plan_id, "renew", int(plan["price"]), service_id)
-        order = self.db.get_order(order_id)
+        order = self._create_order(query.from_user.id, plan_id, service_id)
         await query.answer()
-        await query.message.reply_text(
-            T.order_summary(order, plan), parse_mode=HTML, reply_markup=self._order_buttons(order)
-        )
+        await self._post_order(context.bot, query.message.chat_id, order)
 
     async def _cb_discount(self, update: Update, context: Ctx, order_id: int) -> None:
         query = update.callback_query
@@ -472,6 +575,54 @@ class SalesBot:
         await query.answer()
         await query.message.reply_text(T.ORDER_CANCELLED)
 
+    # ---- Mini App actions (called by webapp.py) ----------------------------
+    # Each returns {"result": ...} for the page:
+    #   "sent"    the order summary is waiting in the chat
+    #   "created" the free trial was made (the page reloads to show it)
+    #   "join"    the user must join the channel first; the bot asked them in the chat
+    #   "start"   the bot can't message this user yet; the page opens a /start link instead
+    #   "error"   with a "message" to show
+    def _after_join(self, user_id: int, action: str) -> None:
+        if self.application is not None:
+            self.application.user_data[user_id]["after_join"] = action
+
+    async def app_order(self, bot: Bot, user_id: int, plan_id: int, service_id: int | None) -> dict:
+        if self.db.get_user(user_id) is None:
+            return {"result": "start"}
+        problem = self._order_problem(user_id, plan_id, service_id)
+        if problem:
+            return {"result": "error", "message": problem}
+        try:
+            if not await self._is_member(bot, user_id):
+                self._after_join(user_id, f"buy_{plan_id}" if service_id is None else f"renew_{service_id}_{plan_id}")
+                await self._send_join_prompt(bot, user_id)
+                return {"result": "join"}
+            await self._post_order(bot, user_id, self._create_order(user_id, plan_id, service_id))
+        except Forbidden:
+            return {"result": "start"}
+        except TelegramError as exc:
+            log.warning("mini app order of %s failed: %s", user_id, exc)
+            return {"result": "error", "message": T.TEMP_ERROR}
+        return {"result": "sent"}
+
+    async def app_trial(self, bot: Bot, user_id: int) -> dict:
+        if self.db.get_user(user_id) is None:
+            return {"result": "start"}
+        if not self.cfg.trial_enabled:
+            return {"result": "error", "message": T.TRIAL_DISABLED}
+        try:
+            if not await self._is_member(bot, user_id):
+                self._after_join(user_id, "trial")
+                await self._send_join_prompt(bot, user_id)
+                return {"result": "join"}
+        except Forbidden:
+            return {"result": "start"}
+        except TelegramError as exc:
+            log.warning("mini app trial of %s failed: %s", user_id, exc)
+            return {"result": "error", "message": T.TEMP_ERROR}
+        created, reason = await self._give_trial(bot, user_id, tell_errors=False)
+        return {"result": "created"} if created else {"result": "error", "message": reason}
+
     # ---- delivery and admin decisions --------------------------------------
     async def _deliver(self, context: Ctx, order_id: int, admin_id: int | None) -> None:
         result = await self.shop.fulfil(order_id, admin_id)
@@ -482,7 +633,7 @@ class SalesBot:
         # The order is already approved at this point, so a failed message must not undo it:
         # the user can still get the link from "my subscriptions".
         try:
-            await self._send_link(context, order["tg_id"], result.service, text)
+            await self._send_link(context.bot, order["tg_id"], result.service, text)
         except Forbidden:
             self.db.mark_blocked(order["tg_id"])
         except TelegramError as exc:

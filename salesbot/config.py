@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 
 class ConfigError(Exception):
@@ -42,6 +43,12 @@ class Config:
     db_path: str
     reminder_hours: int
     backup_hours: int
+    # Mini App (the customer page behind the bot's "Open" button). Off while webapp_port is 0.
+    webapp_url: str = ""  # public https address of the page, used for the bot's menu button
+    webapp_port: int = 0  # port of the built-in web server
+    webapp_host: str = "0.0.0.0"
+    webapp_cert: str = ""  # TLS certificate and key; both empty = plain HTTP (behind a tunnel or proxy)
+    webapp_key: str = ""
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -70,6 +77,25 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     if channel.startswith("@") and not channel_link:
         channel_link = f"https://t.me/{channel[1:]}"
 
+    webapp_url = get("WEBAPP_URL", "")
+    if webapp_url and not webapp_url.startswith("https://"):
+        raise ConfigError("WEBAPP_URL must start with https:// (Telegram opens Mini Apps only over HTTPS)")
+    if webapp_url and urlsplit(webapp_url).path == "":
+        webapp_url += "/"
+    webapp_cert = get("WEBAPP_CERT", "")
+    webapp_key = get("WEBAPP_KEY", "")
+    if bool(webapp_cert) != bool(webapp_key):
+        raise ConfigError("set both WEBAPP_CERT and WEBAPP_KEY, or neither")
+
+    try:
+        webapp_port = int(get("WEBAPP_PORT", "0"))
+    except ValueError as exc:
+        raise ConfigError(f"invalid number in .env: {exc}") from exc
+    if not 0 <= webapp_port <= 65535:
+        raise ConfigError("WEBAPP_PORT must be between 1 and 65535 (0 = Mini App off)")
+    if webapp_url and not webapp_port:
+        raise ConfigError("WEBAPP_URL is set but WEBAPP_PORT is not: the Mini App needs its web server")
+
     try:
         return Config(
             bot_token=get("BOT_TOKEN"),
@@ -93,6 +119,11 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             db_path=get("DB_PATH", "data/bot.db"),
             reminder_hours=int(get("REMINDER_HOURS", "6")),
             backup_hours=int(get("BACKUP_HOURS", "24")),
+            webapp_url=webapp_url,
+            webapp_port=webapp_port,
+            webapp_host=get("WEBAPP_HOST", "0.0.0.0"),
+            webapp_cert=webapp_cert,
+            webapp_key=webapp_key,
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

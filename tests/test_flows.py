@@ -104,7 +104,8 @@ class FakePanel:
 
 
 class Harness:
-    def __init__(self, channel=""):
+    def __init__(self, channel="", env=None):
+        overrides = env or {}
         env = {
             "BOT_TOKEN": "123:abc",
             "ADMIN_IDS": str(ADMIN),
@@ -116,6 +117,7 @@ class Harness:
             "CARD_HOLDER": "Ali",
             "SUPPORT": "@support",
             "CHANNEL": channel,
+            **overrides,
         }
         self.cfg = load_config(env)
         self.db = DB(":memory:")

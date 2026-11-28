@@ -1,6 +1,6 @@
 # ربات فروش اشتراک برای پنل 3x-ui
 
-A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-card payments with admin approval, automatic client creation, renewals, free trials, discount codes, referrals, forced channel membership, renewal reminders, broadcasts and daily backups. The rest of this README is in Persian.
+A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-card payments with admin approval, automatic client creation, renewals, free trials, discount codes, referrals, forced channel membership, renewal reminders, broadcasts, daily backups, and an optional Telegram Mini App (the bot's Open button) where customers see their subscriptions. The rest of this README is in Persian.
 
 این ربات تلگرام فروش اشتراک VPN رو خودکار می‌کنه. پلن‌ها رو نشون می‌ده، پرداخت کارت به کارت رو با تأیید مدیر می‌گیره، کاربر رو خودش توی پنل 3x-ui (نسخه‌ی ۳) می‌سازه و لینک سابسکریپشن و QR کد رو برای مشتری می‌فرسته.
 
@@ -14,6 +14,7 @@ A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-ca
 - یه اکانت تست رایگان برای هر نفر
 - کد تخفیف، و لینک دعوت: با اولین خرید هر دوستی که دعوت کرده، یه کد تخفیف هدیه می‌گیره
 - یادآوری خودکار وقتی اشتراک نزدیک تموم شدنه یا حجمش کم شده
+- اپ داخل تلگرام با دکمه‌ی Open (اختیاری): دیدن اشتراک‌ها، افزودن یه‌لمسی به v2rayNG و Happ و Hiddify، کد QR، خرید و تمدید
 
 **برای مدیر:**
 - رسید هر خرید با دکمه‌ی «تأیید» و «رد» میاد. با تأیید، ربات خودش کاربر رو توی پنل می‌سازه یا تمدید می‌کنه.
@@ -71,6 +72,39 @@ cd /opt/salesbot && bash install.sh
 
 هر مدیر باید حداقل یه بار به ربات `/start` بده، وگرنه ربات نمی‌تونه براش رسید بفرسته.
 
+## اپ تلگرام (دکمه‌ی Open)
+
+ربات می‌تونه یه صفحه‌ی اختصاصی برای مشتری‌ها داشته باشه که توی خود تلگرام باز می‌شه (Mini App)، مثل ربات‌های همستر و نات‌کوین. مشتری اونجا:
+
+- اشتراک‌هاش رو با حجم باقی‌مونده، تاریخ انقضا و روزهای مونده می‌بینه
+- با «اتصال سریع» اشتراک رو با یه لمس به v2rayNG، Happ، Hiddify، Streisand، V2Box یا v2RayTun اضافه می‌کنه
+- لینک اشتراک رو کپی می‌کنه یا کد QR اون رو می‌بینه
+- پلن‌ها رو می‌بینه و خرید، تمدید یا اکانت تست رو شروع می‌کنه
+- لینک دعوت و کدهای تخفیفش رو می‌بینه
+
+پرداخت مثل قبل توی چت ربات انجام می‌شه: وقتی مشتری توی اپ «خرید» رو می‌زنه، ربات خلاصه‌ی سفارش رو توی چت می‌فرسته و اپ مشتری رو به چت می‌بره.
+
+این بخش اختیاریه و تا راهش نندازی خاموشه. **پیش‌نیاز:** یه زیردامنه روی Cloudflare (مثلاً `app.example.com`) و گواهی Origin کلودفلر (فایل PEM و کلیدش) که اون زیردامنه رو پوشش بده.
+
+1. روی سرور بزن:
+   ```bash
+   cd /opt/salesbot && bash install.sh webapp
+   ```
+   دامنه، پورت (پیش‌فرض `2087`) و مسیر گواهی و کلیدش رو می‌پرسه. یه کپی از گواهی برای ربات برمی‌داره، وب‌سرور اپ رو روشن می‌کنه و دکمه‌ی منوی ربات (کنار جای تایپ) رو روی اپ می‌ذاره. آخرش باید بنویسه `the Mini App web server is running`.
+2. توی Cloudflare:
+   - **DNS:** یه رکورد `A` برای زیردامنه به IP سرور، با ابر نارنجی (Proxied).
+   - **Rules ← Origin Rules:** وقتی Hostname برابر زیردامنه‌ست، Destination Port رو بذار روی همون پورت.
+3. **فایروال:** پورت رو فقط برای رنج IPهای [Cloudflare](https://www.cloudflare.com/ips/) باز کن.
+4. **BotFather:** `/mybots` ← ربات ← Bot Settings ← Configure Mini App ← Enable Mini App، و آدرس `https://app.example.com/` رو بفرست. از این به بعد کنار اسم ربات توی لیست چت‌ها دکمه‌ی Open دیده می‌شه.
+
+نکته‌ها:
+
+- اپ هر کاربر رو با امضای تلگرام (initData) می‌شناسه، پس هر کس فقط اشتراک‌های خودش رو می‌بینه.
+- صفحه هیچ فایلی از سایت‌های دیگه (حتی telegram.org) بار نمی‌کنه، پس جایی که اون‌ها فیلترن هم باز می‌شه.
+- اگه وب‌سرور اپ بالا نیاد، ربات فروش کار خودش رو می‌کنه و فقط خطا توی لاگ نوشته می‌شه.
+- لوگوی صفحه همون عکس پروفایل رباته.
+- برای خاموش کردن، خط‌های `WEBAPP_` رو از `.env` پاک کن، ربات رو ری‌استارت کن، و توی BotFather دکمه‌ی منو و Mini App رو غیرفعال کن.
+
 ## دستورهای مدیریت
 
 | دستور | کار |
@@ -126,6 +160,8 @@ cd /opt/salesbot && bash install.sh
 | رسیدها برای مدیر نمیان | مدیر باید یه بار به ربات `/start` داده باشه، و آیدیش توی `ADMIN_IDS` درست باشه. |
 | عضویت اجباری کار نمی‌کنه | ربات باید ادمین کانال باشه. |
 | ربات بالا نمیاد | `journalctl -u salesbot -n 50 --no-pager` رو بزن و خطا رو بخون. |
+| اپ باز نمی‌شه یا صفحه‌ی خطای Cloudflare میاد | روی سرور بزن `curl -k https://127.0.0.1:2087/healthz` (با پورت خودت). اگه `ok` داد، مشکل از Origin Rule، رکورد DNS یا فایروال‌ه. |
+| اپ می‌گه «این صفحه رو از داخل تلگرام باز کن» | صفحه رو با مرورگر باز کردی. باید از دکمه‌ی Open یا دکمه‌ی منوی ربات بازش کنی. |
 
 ## تست‌ها
 

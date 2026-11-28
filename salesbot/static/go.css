@@ -1,0 +1,52 @@
+/* The hand-off page that opens a VPN app with the user's subscription link. */
+@font-face {
+  font-family: "Vazirmatn";
+  src: url("vazirmatn-33.0.3.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range: U+0600-06FF, U+0750-077F, U+08A0-08FF, U+200C-200F, U+FB50-FDFF, U+FE70-FEFF;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: 24px 16px;
+  color: #eef2ff;
+  font: 15px/1.7 "Vazirmatn", system-ui, -apple-system, "Segoe UI", Roboto, Tahoma, sans-serif;
+  background:
+    radial-gradient(90% 50% at 90% -8%, rgba(59, 130, 246, 0.26), transparent 65%),
+    radial-gradient(70% 40% at 0% 6%, rgba(168, 85, 247, 0.17), transparent 62%),
+    #070a18;
+}
+.go { width: 100%; max-width: 420px; text-align: center; }
+.logo {
+  width: 76px;
+  height: 76px;
+  margin: 0 auto 18px;
+  display: block;
+  border-radius: 50%;
+  object-fit: cover;
+  background: #0b1024;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.06), 0 10px 30px rgba(59, 130, 246, 0.4);
+}
+h1 { margin: 0 0 6px; font-size: 20px; }
+p { margin: 0 0 20px; color: #9aa8cc; font-size: 14px; }
+.btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 50px;
+  margin: 0 0 18px;
+  border-radius: 15px;
+  color: #fff;
+  font-weight: 700;
+  font-size: 15.5px;
+  text-decoration: none;
+  background: linear-gradient(135deg, #22d3ee 0%, #3b82f6 52%, #a855f7 100%);
+  box-shadow: 0 8px 24px rgba(59, 130, 246, 0.35);
+}
+.btn:focus-visible { outline: 2px solid #22d3ee; outline-offset: 3px; }
+.hint { color: #66739a; font-size: 12.5px; }

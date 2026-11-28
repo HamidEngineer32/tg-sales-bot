@@ -16,6 +16,9 @@ BTN_REF = "👥 معرفی دوستان"
 BTN_GUIDE = "📚 آموزش اتصال"
 BTN_SUPPORT = "💬 پشتیبانی"
 BTN_ADMIN = "⚙️ مدیریت"
+# Mini App: the button next to the message box, and the button under subscription messages
+MENU_BUTTON = "Open"
+BTN_OPEN_APP = "📱 باز کردن اپ"
 
 # ---- fixed messages ---------------------------------------------------------
 JOIN_REQUIRED = "برای استفاده از ربات، اول عضو کانال ما شو و بعد «✅ عضو شدم» رو بزن."

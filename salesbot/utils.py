@@ -88,6 +88,11 @@ def jalali_date(ts_ms: int) -> str:
     return fa(f"{jy:04d}/{jm:02d}/{jd:02d}")
 
 
+def clock(ts_ms: int) -> str:
+    """Unix milliseconds -> '۱۴:۰۵' in Tehran time."""
+    return fa(datetime.fromtimestamp(ts_ms / 1000, tz=TEHRAN).strftime("%H:%M"))
+
+
 def random_id(length: int = 16) -> str:
     alphabet = string.ascii_lowercase + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))

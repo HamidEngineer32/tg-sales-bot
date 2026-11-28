@@ -37,8 +37,9 @@ from telegram.ext import (
 from . import texts as T
 from .config import Config
 from .db import DB
-from .logic import Shop, ShopError, apply_discount, reminder_reason
+from .logic import USDT_MINUTES, USDT_RATE_KEY, USDT_WATCH_HOURS, Shop, ShopError, apply_discount, reminder_reason
 from .panel import Panel, PanelError
+from .tron import Transfer, Tron, TronError, usdt_for_toman
 from .utils import en_digits, fa, qr_png
 from .webapp import MiniApp
 
@@ -53,6 +54,19 @@ AD_LINK = re.compile(r"ad_([A-Za-z0-9_]{1,40})")
 STAFF_ACTIONS = {"give", "givep", "giveok", "mren", "mrenp", "mrenok", "slink", "staffx"}
 # Plan editor buttons (admins only)
 PLAN_ACTIONS = {"pe", "pef", "pet", "pex"}
+
+# USDT watcher: seconds between checks while a customer is paying, while only late payments can still
+# come, with nothing to watch, and after TronGrid failed. Staff hear of failures lasting USDT_ALERT_AFTER.
+USDT_POLL = 20
+USDT_LATE_POLL = 60
+USDT_IDLE = 20
+USDT_RETRY = 60
+USDT_ALERT_AFTER = 600
+USDT_GRACE = 180  # a payment sent just before the deadline needs a minute or two to be confirmed
+CLOCK_SLACK_MS = 60_000  # a transfer can't pay an order whose amount was given after it (allowing clock drift)
+# Order states a found USDT payment still delivers from (approved and processing are handled already)
+USDT_PAYABLE = ("draft", "awaiting_receipt", "pending", "expired", "cancelled", "rejected")
+USDT_RATE_MIN, USDT_RATE_MAX = 1_000, 100_000_000
 
 
 def parse_plan_value(field: str, raw: str) -> float | int | str | None:
@@ -91,6 +105,9 @@ class SalesBot:
         self.miniapp = MiniApp(self) if cfg.webapp_port else None
         self._tasks: list[asyncio.Task] = []
         self._done: set[tuple[int, int]] = set()  # confirmation messages already acted on
+        self.tron = Tron(cfg.trongrid_api_key) if cfg.usdt_wallet else None
+        self._usdt_failing_since: int | None = None
+        self._usdt_alerted = False
 
     # ---- setup -------------------------------------------------------------
     def build(self) -> Application:
@@ -138,6 +155,7 @@ class SalesBot:
             "applylimit": self.cmd_applylimit,
             "adlink": self.cmd_adlink,
             "ads": self.cmd_ads,
+            "usdtrate": self.cmd_usdtrate,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -157,6 +175,10 @@ class SalesBot:
         self._tasks.append(asyncio.create_task(self._reminder_loop(app)))
         if self.cfg.backup_hours > 0:
             self._tasks.append(asyncio.create_task(self._backup_loop(app)))
+        if self.tron is not None:
+            self._tasks.append(asyncio.create_task(self._usdt_loop(app)))
+            if self.shop.usdt_rate() <= 0:
+                log.info("USDT_WALLET is set; send /usdtrate <Toman per USDT> to the bot to offer USDT payments")
         log.info("bot @%s started; admins=%s", app.bot.username, sorted(self.cfg.admin_ids))
         if self.miniapp:
             await self._start_miniapp(app.bot)
@@ -212,6 +234,8 @@ class SalesBot:
             task.cancel()
         if self.miniapp:
             await self.miniapp.stop()
+        if self.tron is not None:
+            await self.tron.close()
         await self.panel.close()
 
     async def on_error(self, update: object, context: Ctx) -> None:
@@ -291,7 +315,11 @@ class SalesBot:
         rows = []
         if not order["discount_code"]:
             rows.append([("🏷 کد تخفیف دارم", f"disc:{order['id']}")])
-        rows.append([("💳 پرداخت", f"pay:{order['id']}"), ("❌ انصراف", f"cancel:{order['id']}")])
+        if order["final_price"] > 0 and self.shop.usdt_ready():
+            rows.append([(T.BTN_PAY_CARD, f"pay:{order['id']}"), (T.BTN_PAY_USDT, f"usdt:{order['id']}")])
+            rows.append([("❌ انصراف", f"cancel:{order['id']}")])
+        else:
+            rows.append([("💳 پرداخت", f"pay:{order['id']}"), ("❌ انصراف", f"cancel:{order['id']}")])
         return inline(rows)
 
     async def _send_link(self, bot: Bot, chat_id: int, service: sqlite3.Row, text: str) -> None:
@@ -391,7 +419,7 @@ class SalesBot:
         if context.user_data.get("state") == "broadcast" and self.cfg.is_admin(user_id):
             await self._broadcast_preview(update, context)
             return
-        order = self.db.latest_awaiting_receipt(user_id)
+        order = self.db.latest_awaiting_receipt(user_id, expired_since=int(time.time()) - USDT_WATCH_HOURS * 3600)
         if order is None:
             await message.reply_text(T.NO_ORDER_FOR_RECEIPT)
             return
@@ -509,6 +537,11 @@ class SalesBot:
                 await self._cb_discount(update, context, int(rest))
             elif action == "pay":
                 await self._cb_pay(update, context, int(rest))
+            elif action == "usdt":
+                await self._cb_usdt(update, context, int(rest))
+            elif action == "utx" and self.cfg.is_staff(user_id):
+                transfer_id, order_id = rest.split(":")
+                await self._cb_usdt_assign(update, context, int(transfer_id), int(order_id))
             elif action == "cancel":
                 await self._cb_cancel(update, context, int(rest))
             elif action in ("ok", "no") and self.cfg.is_staff(user_id):
@@ -682,16 +715,48 @@ class SalesBot:
                 return
             await query.answer()
             try:
-                await self._deliver(context, order_id, admin_id=None)
+                await self._deliver(context.bot, order_id, admin_id=None)
             except (ShopError, PanelError) as exc:
                 log.error("free order %s failed: %s", order_id, exc)
                 await query.message.reply_text(T.DELIVERY_FAILED_USER)
                 await self._notify_staff(context.bot, order_id, error=str(exc))
             return
         self.db.move_order(order_id, "awaiting_receipt", ("draft",))
+        self.db.set_pay_method(order_id, "card")  # an amount given for USDT before is still accepted
         await query.answer()
         await query.message.reply_text(
             T.payment_info(int(order["final_price"]), self.cfg.card_number, self.cfg.card_holder),
+            parse_mode=HTML,
+            reply_markup=inline([[("❌ انصراف", f"cancel:{order_id}")]]),
+        )
+
+    async def _cb_usdt(self, update: Update, context: Ctx, order_id: int) -> None:
+        """Pay with USDT: the order gets its own exact amount, and the watcher delivers once it arrives."""
+        query = update.callback_query
+        order = self._own_order(order_id, query.from_user.id)
+        if order is None or order["status"] not in ("draft", "awaiting_receipt") or order["final_price"] <= 0:
+            await query.answer(T.ORDER_NOT_EDITABLE, show_alert=True)
+            return
+        if not self.shop.usdt_ready():
+            await query.answer(T.USDT_OFF, show_alert=True)
+            return
+        context.user_data.pop("state", None)
+        if self.shop.usdt_quote_open(order):
+            self.db.set_pay_method(order_id, "usdt")  # pressed again: same amount, same deadline
+        elif self.shop.quote_usdt(order) is None:
+            await query.answer(T.TEMP_ERROR, show_alert=True)
+            return
+        order = self.db.get_order(order_id)
+        await query.answer()
+        await query.message.reply_text(
+            T.usdt_payment(
+                order_id,
+                int(order["usdt_amount"]),
+                int(order["final_price"]),
+                self.cfg.usdt_wallet,
+                self.shop.usdt_deadline(order),
+                USDT_MINUTES,
+            ),
             parse_mode=HTML,
             reply_markup=inline([[("❌ انصراف", f"cancel:{order_id}")]]),
         )
@@ -755,7 +820,7 @@ class SalesBot:
         return {"result": "created"} if created else {"result": "error", "message": reason}
 
     # ---- delivery and admin decisions --------------------------------------
-    async def _deliver(self, context: Ctx, order_id: int, admin_id: int | None) -> None:
+    async def _deliver(self, bot: Bot, order_id: int, admin_id: int | None) -> None:
         result = await self.shop.fulfil(order_id, admin_id)
         order = self.db.get_order(order_id)
         plan = self._as_ordered(self.db.get_plan(order["plan_id"]), order)
@@ -764,7 +829,7 @@ class SalesBot:
         # The order is already approved at this point, so a failed message must not undo it:
         # the user can still get the link from "my subscriptions".
         try:
-            await self._send_link(context.bot, order["tg_id"], result.service, text)
+            await self._send_link(bot, order["tg_id"], result.service, text)
         except Forbidden:
             self.db.mark_blocked(order["tg_id"])
         except TelegramError as exc:
@@ -772,7 +837,7 @@ class SalesBot:
         if result.referral:
             referrer, code = result.referral
             try:
-                await context.bot.send_message(
+                await bot.send_message(
                     referrer, T.referral_reward(code, self.cfg.referral_percent), parse_mode=HTML
                 )
             except TelegramError as exc:
@@ -848,7 +913,7 @@ class SalesBot:
                 return
             await query.answer("در حال ساخت اشتراک…")
             try:
-                await self._deliver(context, order_id, admin_id=admin.id)
+                await self._deliver(context.bot, order_id, admin_id=admin.id)
             except (ShopError, PanelError) as exc:
                 log.error("order %s failed: %s", order_id, exc)
                 await query.message.reply_text(T.fulfil_error(str(exc)), parse_mode=HTML)
@@ -1157,7 +1222,7 @@ class SalesBot:
     async def _tell_admins(self, bot: Bot, text: str, actor_id: int) -> None:
         for admin in sorted(self.cfg.admin_ids - {actor_id}):
             try:
-                await bot.send_message(admin, text, parse_mode=HTML)
+                await bot.send_message(admin, text, parse_mode=HTML, disable_web_page_preview=True)
             except TelegramError as exc:
                 log.info("could not notify admin %s: %s", admin, exc)
 
@@ -1426,3 +1491,170 @@ class SalesBot:
                 log.info("reminder to %s failed: %s", service["tg_id"], exc)
             self.db.set_reminded(service["id"])
             await asyncio.sleep(0.1)
+
+    # ---- USDT payments -----------------------------------------------------
+    async def cmd_usdtrate(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if context.args:
+            raw = en_digits("".join(context.args))
+            for separator in (",", "٬", "،"):
+                raw = raw.replace(separator, "")
+            if not raw.isdigit() or (int(raw) != 0 and not USDT_RATE_MIN <= int(raw) <= USDT_RATE_MAX):
+                await message.reply_text(T.USDT_RATE_USAGE, parse_mode=HTML)
+                return
+            self.db.set_setting(USDT_RATE_KEY, raw.lstrip("0") or None)
+        rate = self.shop.usdt_rate()
+        row = self.db.get_setting(USDT_RATE_KEY)
+        plans = self.db.list_plans()
+        example = None
+        if rate > 0 and plans:
+            plan = plans[0]
+            example = (plan["title"], int(plan["price"]), usdt_for_toman(int(plan["price"]), rate))
+        await message.reply_text(
+            T.usdt_rate_info(rate, row["updated_at"] if row else None, bool(self.cfg.usdt_wallet), example),
+            parse_mode=HTML,
+        )
+
+    async def _usdt_loop(self, app: Application) -> None:
+        await asyncio.sleep(15)
+        while True:
+            try:
+                delay = await self._check_usdt(app.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("USDT check failed")
+                delay = USDT_RETRY
+            await asyncio.sleep(delay)
+
+    async def _check_usdt(self, bot: Bot) -> int:
+        """One round of the USDT watcher: deliver orders whose payment arrived, then close the ones whose
+        time ran out. Returns the seconds to wait before the next round."""
+        now = int(time.time())
+        orders = self.db.usdt_watch_orders(now - USDT_WATCH_HOURS * 3600)
+        failed = False
+        if orders and self.tron is not None:
+            since_ms = min(o["usdt_at"] for o in orders) * 1000 - CLOCK_SLACK_MS
+            try:
+                transfers = await self.tron.incoming_usdt(self.cfg.usdt_wallet, since_ms)
+            except TronError as exc:
+                failed = True
+                await self._usdt_trouble(bot, str(exc), now)
+            else:
+                await self._usdt_recovered(bot)
+                for transfer in transfers:
+                    if not self.db.usdt_transfer_seen(transfer.tx_id):
+                        await self._handle_transfer(bot, transfer)
+        await self._expire_usdt_orders(bot, now)
+        if not orders:
+            return USDT_IDLE
+        if failed:
+            return USDT_RETRY
+        paying = any(
+            o["pay_method"] == "usdt" and o["status"] == "awaiting_receipt" and self.shop.usdt_deadline(o) > now
+            for o in orders
+        )
+        return USDT_POLL if paying else USDT_LATE_POLL
+
+    async def _handle_transfer(self, bot: Bot, transfer: Transfer) -> None:
+        orders = self.db.usdt_watch_orders(int(time.time()) - USDT_WATCH_HOURS * 3600)
+        possible = [o for o in orders if o["usdt_at"] * 1000 - CLOCK_SLACK_MS <= transfer.paid_at]
+        match = next((o for o in possible if o["usdt_amount"] == transfer.amount), None)
+        transfer_id = self.db.add_usdt_transfer(
+            transfer.tx_id, transfer.amount, transfer.sender, transfer.paid_at, match["id"] if match else None
+        )
+        if transfer_id is None:
+            return  # recorded already
+        if match is None:
+            log.info("USDT transfer %s of %s matched no order", transfer.tx_id, transfer.amount)
+            await self._usdt_unmatched(bot, transfer_id, transfer, possible)
+            return
+        log.info("USDT transfer %s paid order %s", transfer.tx_id, match["id"])
+        if self.db.set_usdt_paid(match["id"], transfer.tx_id) and not await self._usdt_paid(bot, match["id"]):
+            # Delivered already. If staff approved a screenshot of this very payment, all is well; if the
+            # customer switched to card to card and paid that way too, they paid twice.
+            if match["pay_method"] != "usdt":
+                _, caption = self._receipt_caption(match["id"])
+                await self._tell_admins(bot, T.usdt_after_delivery(caption), actor_id=0)
+
+    async def _usdt_paid(self, bot: Bot, order_id: int, staff=None) -> bool:
+        """Deliver an order paid in USDT. False if there was nothing to do (delivered already)."""
+        if not self.db.move_order(order_id, "processing", USDT_PAYABLE):
+            return False
+        try:
+            await self._deliver(bot, order_id, admin_id=staff.id if staff else None)
+        except (ShopError, PanelError) as exc:
+            # The order is back in the staff queue; they approve it with the usual button once it's fixed.
+            log.error("USDT order %s failed: %s", order_id, exc)
+            order = self.db.get_order(order_id)
+            try:
+                await bot.send_message(order["tg_id"], T.DELIVERY_FAILED_USER)
+            except TelegramError:
+                pass
+            await self._notify_staff(bot, order_id, error=str(exc))
+            return True
+        by = (staff.first_name or str(staff.id)) if staff else None
+        await self._close_receipts(bot, order_id, T.usdt_paid_suffix(by), None)
+        _, caption = self._receipt_caption(order_id)
+        await self._tell_admins(bot, T.usdt_sale(caption, by), actor_id=staff.id if staff else 0)
+        return True
+
+    async def _usdt_unmatched(self, bot: Bot, transfer_id: int, transfer: Transfer, orders: list[sqlite3.Row]) -> None:
+        """Tell the staff about a payment that matched no order, with the closest open orders to pick from."""
+        open_orders = [o for o in orders if o["status"] not in ("approved", "processing")]
+        open_orders.sort(key=lambda o: abs(o["usdt_amount"] - transfer.amount))
+        candidates = [(o, self.db.get_user(o["tg_id"])) for o in open_orders[:3]]
+        text = T.usdt_unmatched(transfer.amount, transfer.sender, transfer.paid_at, transfer.tx_id, candidates)
+        rows = [[(T.usdt_assign_button(o["id"]), f"utx:{transfer_id}:{o['id']}")] for o, _ in candidates]
+        for chat_id in sorted(self.cfg.admin_ids | self.cfg.reviewer_ids):
+            try:
+                await bot.send_message(
+                    chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=inline(rows) if rows else None
+                )
+            except TelegramError as exc:
+                log.info("could not tell %s about an unmatched USDT transfer: %s", chat_id, exc)
+
+    async def _cb_usdt_assign(self, update: Update, context: Ctx, transfer_id: int, order_id: int) -> None:
+        """A staff member says an unmatched transfer paid this order (e.g. the exchange took its fee from it)."""
+        query = update.callback_query
+        transfer = self.db.get_usdt_transfer(transfer_id)
+        order = self.db.get_order(order_id)
+        if (
+            transfer is None
+            or order is None
+            or order["usdt_tx"] is not None
+            or order["status"] in ("approved", "processing")
+            or not self.db.assign_usdt_transfer(transfer_id, order_id)
+        ):
+            await query.answer(T.USDT_ASSIGN_DONE, show_alert=True)
+            return
+        self.db.set_usdt_paid(order_id, transfer["tx_id"])
+        await query.answer(T.WORKING)
+        staff = query.from_user
+        await self._mark_decided(query.message, T.usdt_assigned(order_id, staff.first_name or str(staff.id)))
+        await self._usdt_paid(context.bot, order_id, staff=staff)
+
+    async def _expire_usdt_orders(self, bot: Bot, now: int) -> None:
+        for order in self.db.overdue_usdt_orders(now - USDT_MINUTES * 60 - USDT_GRACE):
+            if not self.db.move_order(order["id"], "expired", ("awaiting_receipt",)):
+                continue
+            try:
+                await bot.send_message(order["tg_id"], T.usdt_expired(order["id"], USDT_WATCH_HOURS), parse_mode=HTML)
+            except Forbidden:
+                self.db.mark_blocked(order["tg_id"])
+            except TelegramError as exc:
+                log.info("could not tell %s that order %s expired: %s", order["tg_id"], order["id"], exc)
+
+    async def _usdt_trouble(self, bot: Bot, error: str, now: int) -> None:
+        log.warning("USDT check failed: %s", error)
+        if self._usdt_failing_since is None:
+            self._usdt_failing_since = now
+        if not self._usdt_alerted and now - self._usdt_failing_since >= USDT_ALERT_AFTER:
+            self._usdt_alerted = True
+            await self._tell_admins(bot, T.usdt_trouble(error), actor_id=0)
+
+    async def _usdt_recovered(self, bot: Bot) -> None:
+        if self._usdt_alerted:
+            await self._tell_admins(bot, T.USDT_BACK, actor_id=0)
+        self._usdt_failing_since = None
+        self._usdt_alerted = False

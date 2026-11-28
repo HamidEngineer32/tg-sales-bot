@@ -4,6 +4,7 @@
 #   bash install.sh update        pull the latest code and restart
 #   bash install.sh reconfigure   answer the setup questions again (rewrites .env)
 #   bash install.sh webapp        set up the Mini App (the customer page behind the bot's Open button)
+#   bash install.sh usdt          set up USDT (TRC20) payments: your wallet address and an optional TronGrid key
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -144,8 +145,8 @@ configure() {
 
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
-    local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App
-    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+)=' "$ENV_FILE" || true)
+    local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App, USDT
+    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+|USDT_WALLET|TRONGRID_API_KEY)=' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF
@@ -281,6 +282,46 @@ The bot has already set its menu button (next to the message box) to open the Mi
 EOF
 }
 
+setup_usdt() {
+    [[ -f $ENV_FILE ]] || die "install the bot first: bash install.sh"
+    [[ -x $APP_DIR/venv/bin/python ]] || die "the bot's Python environment is missing: run bash install.sh"
+    echo
+    green "USDT payments: customers pay USDT on the TRON network (TRC20) and the bot delivers by itself."
+    echo "Use a wallet of your own (Trust Wallet, TronLink...), not an exchange deposit address:"
+    echo "exchanges often don't credit small deposits. Only the public address goes here, never the"
+    echo "wallet's recovery phrase or private key."
+    echo
+
+    local current wallet key
+    current=$(env_value USDT_WALLET)
+    ask wallet "TRC20 wallet address (starts with T; - turns USDT payments off)" "$current"
+    if [[ $wallet == "-" ]]; then
+        set_env USDT_WALLET ""
+        green "USDT payments are off."
+        restart_and_check
+        return
+    fi
+    if ! (cd "$APP_DIR" && venv/bin/python -B -c 'import sys; from salesbot.tron import is_tron_address; sys.exit(not is_tron_address(sys.argv[1]))' "$wallet"); then
+        die "$wallet is not a valid TRON address. Copy it again from your wallet: it starts with T and has 34 characters."
+    fi
+
+    current=$(env_value TRONGRID_API_KEY)
+    if [[ -n $current ]]; then
+        ask key "TronGrid API key (Enter keeps the current one, - removes it)" "" optional
+        [[ -z $key ]] && key=$current
+        [[ $key == "-" ]] && key=""
+    else
+        ask key "TronGrid API key (optional, free at trongrid.io; Enter to skip)" "" optional
+    fi
+
+    set_env USDT_WALLET "$wallet"
+    set_env TRONGRID_API_KEY "$key"
+    green "saved the USDT settings in $ENV_FILE"
+    restart_and_check
+    echo
+    green "last step: send the bot the price of 1 USDT in Toman, e.g. /usdtrate 105000"
+}
+
 write_service() {
     cat >"/etc/systemd/system/$SERVICE.service" <<EOF
 [Unit]
@@ -345,8 +386,11 @@ main() {
     webapp)
         setup_webapp
         ;;
+    usdt)
+        setup_usdt
+        ;;
     *)
-        die "usage: bash install.sh [install|update|reconfigure|webapp]"
+        die "usage: bash install.sh [install|update|reconfigure|webapp|usdt]"
         ;;
     esac
 }

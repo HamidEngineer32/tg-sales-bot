@@ -362,6 +362,7 @@ class MiniApp:
             "services": views,
             "plans": [plan_view(p) for p in self.db.list_plans()],
             "devices": self.cfg.ip_limit,
+            "usdt": self.shop.usdt_ready(),
             "renew_offer": self._renew_offer(user_id),
             "devices_text": fa(self.cfg.ip_limit),
             "referral": {

@@ -1,4 +1,4 @@
-"""SQLite storage for users, plans, orders, services, discount codes and referrals."""
+"""SQLite storage for users, plans, orders, services, discount codes, referrals and USDT payments."""
 
 from __future__ import annotations
 
@@ -36,12 +36,17 @@ CREATE TABLE IF NOT EXISTS orders (
     discount_code   TEXT,
     gb              REAL,                       -- size and length promised when the order was made
     days            INTEGER,
-    status          TEXT NOT NULL,              -- draft, awaiting_receipt, pending, processing, approved, rejected, cancelled
+    status          TEXT NOT NULL,              -- draft, awaiting_receipt, pending, processing, approved, rejected,
+                                                -- cancelled, expired (a USDT order not paid in time)
     receipt_file_id TEXT,
     receipt_kind    TEXT,                       -- 'photo' or 'document'
     created_at      INTEGER NOT NULL,
     decided_at      INTEGER,
-    decided_by      INTEGER
+    decided_by      INTEGER,
+    pay_method      TEXT,                       -- 'card' or 'usdt': the payment button pressed last
+    usdt_amount     INTEGER,                    -- the order's unique USDT amount, in micro-USDT
+    usdt_at         INTEGER,                    -- when that amount was given (unix seconds)
+    usdt_tx         TEXT                        -- the TRON transaction that paid it
 );
 CREATE TABLE IF NOT EXISTS services (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -83,6 +88,20 @@ CREATE TABLE IF NOT EXISTS receipt_messages (
     message_id  INTEGER NOT NULL,
     PRIMARY KEY (order_id, chat_id, message_id)
 );
+CREATE TABLE IF NOT EXISTS usdt_transfers (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    tx_id     TEXT NOT NULL UNIQUE,             -- every incoming USDT payment the bot has looked at
+    amount    INTEGER NOT NULL,                 -- micro-USDT
+    sender    TEXT,
+    paid_at   INTEGER NOT NULL,                 -- block time, unix milliseconds
+    order_id  INTEGER,                          -- the order it paid; NULL = it matched no order
+    seen_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key         TEXT PRIMARY KEY,               -- values the admins change from Telegram, e.g. the USDT rate
+    value       TEXT NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_services_tg ON services(tg_id);
 """
@@ -105,7 +124,16 @@ class DB:
 
     def _migrate(self) -> None:
         """Add the columns that databases made by older versions don't have yet."""
-        for table, column, kind in (("orders", "gb", "REAL"), ("orders", "days", "INTEGER"), ("users", "source", "TEXT")):
+        added = (
+            ("orders", "gb", "REAL"),
+            ("orders", "days", "INTEGER"),
+            ("users", "source", "TEXT"),
+            ("orders", "pay_method", "TEXT"),
+            ("orders", "usdt_amount", "INTEGER"),
+            ("orders", "usdt_at", "INTEGER"),
+            ("orders", "usdt_tx", "TEXT"),
+        )
+        for table, column, kind in added:
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
@@ -246,12 +274,17 @@ class DB:
         return cur.rowcount == 1
 
     def set_receipt(self, order_id: int, file_id: str, kind: str) -> bool:
+        """Attach a receipt photo and queue the order for the staff. An expired USDT order takes one too
+        (the customer paid late or sent another amount)."""
         cur = self._run(
             "UPDATE orders SET receipt_file_id = ?, receipt_kind = ?, status = 'pending'"
-            " WHERE id = ? AND status = 'awaiting_receipt'",
+            " WHERE id = ? AND status IN ('awaiting_receipt', 'expired')",
             (file_id, kind, order_id),
         )
         return cur.rowcount == 1
+
+    def set_pay_method(self, order_id: int, method: str) -> None:
+        self._run("UPDATE orders SET pay_method = ? WHERE id = ?", (method, order_id))
 
     def finish_order(self, order_id: int, status: str, admin_id: int | None, service_id: int | None = None) -> None:
         self._run(
@@ -269,10 +302,71 @@ class DB:
     def receipt_messages(self, order_id: int) -> list[sqlite3.Row]:
         return self._all("SELECT chat_id, message_id FROM receipt_messages WHERE order_id = ?", (order_id,))
 
-    def latest_awaiting_receipt(self, tg_id: int) -> sqlite3.Row | None:
+    def latest_awaiting_receipt(self, tg_id: int, expired_since: int | None = None) -> sqlite3.Row | None:
+        """The order a receipt photo is for: one waiting for payment, or a USDT order quoted since
+        `expired_since` whose time ran out."""
         return self._one(
-            "SELECT * FROM orders WHERE tg_id = ? AND status = 'awaiting_receipt' ORDER BY id DESC LIMIT 1", (tg_id,)
+            "SELECT * FROM orders WHERE tg_id = ? AND (status = 'awaiting_receipt'"
+            " OR (status = 'expired' AND usdt_at >= ?)) ORDER BY id DESC LIMIT 1",
+            (tg_id, _now() + 1 if expired_since is None else expired_since),
         )
+
+    # ---- USDT payments -----------------------------------------------------
+    def reserved_usdt_amounts(self, since: int, except_order: int = 0) -> set[int]:
+        """Amounts given to orders since `since` that no transfer has paid yet: no other order may get them."""
+        rows = self._all(
+            "SELECT usdt_amount FROM orders WHERE usdt_amount IS NOT NULL AND usdt_tx IS NULL AND usdt_at >= ? AND id != ?",
+            (since, except_order),
+        )
+        return {row["usdt_amount"] for row in rows}
+
+    def set_usdt_quote(self, order_id: int, amount: int) -> bool:
+        cur = self._run(
+            "UPDATE orders SET pay_method = 'usdt', usdt_amount = ?, usdt_at = ?, status = 'awaiting_receipt'"
+            " WHERE id = ? AND status IN ('draft', 'awaiting_receipt') AND usdt_tx IS NULL",
+            (amount, _now(), order_id),
+        )
+        return cur.rowcount == 1
+
+    def usdt_watch_orders(self, since: int) -> list[sqlite3.Row]:
+        """Orders that a USDT transfer may still pay: given an amount since `since` and not paid by one yet."""
+        return self._all(
+            "SELECT * FROM orders WHERE usdt_amount IS NOT NULL AND usdt_tx IS NULL AND usdt_at >= ?"
+            " ORDER BY usdt_at DESC, id DESC",
+            (since,),
+        )
+
+    def overdue_usdt_orders(self, quoted_before: int) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT * FROM orders WHERE pay_method = 'usdt' AND status = 'awaiting_receipt' AND usdt_at < ? ORDER BY id",
+            (quoted_before,),
+        )
+
+    def set_usdt_paid(self, order_id: int, tx_id: str) -> bool:
+        return self._run(
+            "UPDATE orders SET usdt_tx = ? WHERE id = ? AND usdt_tx IS NULL", (tx_id, order_id)
+        ).rowcount == 1
+
+    def usdt_transfer_seen(self, tx_id: str) -> bool:
+        return self._one("SELECT 1 FROM usdt_transfers WHERE tx_id = ?", (tx_id,)) is not None
+
+    def add_usdt_transfer(self, tx_id: str, amount: int, sender: str, paid_at: int, order_id: int | None) -> int | None:
+        """Record a transfer once. Returns its row id, or None if it was already recorded."""
+        cur = self._run(
+            "INSERT OR IGNORE INTO usdt_transfers (tx_id, amount, sender, paid_at, order_id, seen_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (tx_id, amount, sender, paid_at, order_id, _now()),
+        )
+        return cur.lastrowid if cur.rowcount == 1 else None
+
+    def get_usdt_transfer(self, transfer_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM usdt_transfers WHERE id = ?", (transfer_id,))
+
+    def assign_usdt_transfer(self, transfer_id: int, order_id: int) -> bool:
+        """Staff say a transfer that matched no order paid this one. Only the first such claim counts."""
+        return self._run(
+            "UPDATE usdt_transfers SET order_id = ? WHERE id = ? AND order_id IS NULL", (order_id, transfer_id)
+        ).rowcount == 1
 
     def pending_orders(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM orders WHERE status = 'pending' ORDER BY id")
@@ -389,10 +483,27 @@ class DB:
         )
         return row["joined"], row["bought"]
 
+    # ---- settings ----------------------------------------------------------
+    def get_setting(self, key: str) -> sqlite3.Row | None:
+        return self._one("SELECT value, updated_at FROM settings WHERE key = ?", (key,))
+
+    def set_setting(self, key: str, value: str | None) -> None:
+        if value is None:
+            self._run("DELETE FROM settings WHERE key = ?", (key,))
+        else:
+            self._run(
+                "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)", (key, value, _now())
+            )
+
     # ---- stats -------------------------------------------------------------
     def stats(self) -> dict[str, int]:
         day_start = _now() - _now() % 86400
         month_start = _now() - 30 * 86400
+        usdt = self._one(
+            "SELECT COUNT(*) AS n, COALESCE(SUM(t.amount), 0) AS micro FROM usdt_transfers t"
+            " JOIN orders o ON o.id = t.order_id WHERE o.status = 'approved' AND o.decided_at >= ?",
+            (month_start,),
+        )
         return {
             "users": self._one("SELECT COUNT(*) AS n FROM users")["n"],
             "services": self._one("SELECT COUNT(*) AS n FROM services WHERE active = 1 AND is_trial = 0")["n"],
@@ -416,4 +527,6 @@ class DB:
                 " AND kind IN ('manual', 'manual_renew')",
                 (month_start,),
             )["n"],
+            "usdt_30d": usdt["n"],
+            "usdt_micro_30d": usdt["micro"],
         }

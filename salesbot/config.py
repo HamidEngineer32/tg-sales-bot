@@ -7,6 +7,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .tron import is_tron_address
+
 
 class ConfigError(Exception):
     pass
@@ -56,6 +58,9 @@ class Config:
     webapp_host: str = "0.0.0.0"
     webapp_cert: str = ""  # TLS certificate and key; both empty = plain HTTP (behind a tunnel or proxy)
     webapp_key: str = ""
+    # USDT (TRC20) payments, matched on the chain by their exact amount. Off while usdt_wallet is empty.
+    usdt_wallet: str = ""  # the shop's TRON address customers pay to (public address only)
+    trongrid_api_key: str = ""  # optional TronGrid key, for higher request limits
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -97,6 +102,10 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     webapp_key = get("WEBAPP_KEY", "")
     if bool(webapp_cert) != bool(webapp_key):
         raise ConfigError("set both WEBAPP_CERT and WEBAPP_KEY, or neither")
+
+    usdt_wallet = get("USDT_WALLET", "")
+    if usdt_wallet and not is_tron_address(usdt_wallet):
+        raise ConfigError("USDT_WALLET is not a valid TRON (TRC20) address; copy it again from your wallet")
 
     try:
         if not 0 <= int(get("IP_LIMIT", "0")) <= 100:
@@ -145,6 +154,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             webapp_host=get("WEBAPP_HOST", "0.0.0.0"),
             webapp_cert=webapp_cert,
             webapp_key=webapp_key,
+            usdt_wallet=usdt_wallet,
+            trongrid_api_key=get("TRONGRID_API_KEY", ""),
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

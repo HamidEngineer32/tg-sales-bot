@@ -6,7 +6,8 @@ import html
 import sqlite3
 
 from .logic import ServiceStatus
-from .utils import fa, fmt_bytes, fmt_gb, jalali_date, toman
+from .tron import tronscan_link, usdt_text
+from .utils import clock, fa, fmt_bytes, fmt_gb, jalali_date, toman
 
 # ---- main menu buttons ------------------------------------------------------
 BTN_BUY = "🛒 خرید اشتراک"
@@ -34,7 +35,7 @@ RECEIPT_RECEIVED = (
     "بعد از بررسی، اشتراکت همین‌جا برات فرستاده می‌شه. معمولاً زیاد طول نمی‌کشه."
 )
 RECEIPT_ALREADY = "رسید این سفارش قبلاً فرستاده شده و منتظر بررسیه."
-NO_ORDER_FOR_RECEIPT = "برای خرید، اول از «🛒 خرید اشتراک» یه پلن انتخاب کن و «💳 پرداخت» رو بزن، بعد رسید رو بفرست."
+NO_ORDER_FOR_RECEIPT = "برای خرید، اول از «🛒 خرید اشتراک» یه پلن انتخاب کن و دکمه‌ی پرداخت رو بزن، بعد رسید رو بفرست."
 ORDER_CANCELLED = "سفارش لغو شد."
 ORDER_NOT_EDITABLE = "این سفارش دیگه قابل تغییر نیست."
 NO_SERVICES = "هنوز اشتراکی نداری. از «🛒 خرید اشتراک» شروع کن."
@@ -82,6 +83,7 @@ ADMIN_HELP = (
     "/applylimit  اعمال محدودیت تعداد دستگاه (IP_LIMIT) روی اشتراک‌های قبلی\n"
     "/adlink  اسم: لینک جدا برای یه تبلیغ\n"
     "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
+    "/usdtrate  قیمت هر تتر به تومان، برای پرداخت با تتر (۰ = خاموش)\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -280,12 +282,17 @@ def receipt_caption(order: sqlite3.Row, plan: sqlite3.Row | None, user: sqlite3.
     username = f" @{html.escape(user['username'])}" if user and user["username"] else ""
     code = f" (کد: {html.escape(order['discount_code'])})" if order["discount_code"] else ""
     plan_name = html.escape(plan["title"]) if plan else "؟"
-    return (
+    text = (
         f"🧾 سفارش #{order['id']} | {kind}\n"
         f"👤 {name}{username} | <code>{order['tg_id']}</code>\n"
         f"📦 {plan_name}\n"
         f"💰 مبلغ: <b>{toman(order['final_price'])} تومان</b>{code}"
     )
+    if order["usdt_amount"] is not None and (order["pay_method"] == "usdt" or order["usdt_tx"]):
+        text += f"\n💎 با تتر: <code>{usdt_text(order['usdt_amount'])}</code> USDT"
+        if order["usdt_tx"]:
+            text += f' | <a href="{tronscan_link(order["usdt_tx"])}">تراکنش</a>'
+    return text
 
 
 def approved_by(name: str) -> str:
@@ -313,6 +320,10 @@ def stats_text(s: dict[str, int]) -> str:
         f"💰 فروش امروز: {toman(s['sales_today'])} تومان\n"
         f"💰 فروش ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} سفارش)\n"
         f"🎁 اشتراک‌های دستی ۳۰ روز اخیر: {fa(s.get('manual_30d', 0))}"
+    ) + (
+        f"\n💎 پرداخت با تتر ۳۰ روز اخیر: {fa(s['usdt_30d'])} سفارش، {usdt_text(s['usdt_micro_30d'])} USDT"
+        if s.get("usdt_30d")
+        else ""
     )
 
 
@@ -403,6 +414,7 @@ ORDER_STATES = {
     "approved": "تأیید شده",
     "rejected": "رد شده",
     "cancelled": "لغو شده",
+    "expired": "مهلت پرداخت تموم شد",
 }
 
 
@@ -437,7 +449,7 @@ def user_info(
     lines.append("🧾 <b>آخرین سفارش‌ها:</b>")
     lines += [
         f"• #{fa(o['id'])} | {ORDER_KINDS.get(o['kind'], o['kind'])} | {ORDER_STATES.get(o['status'], o['status'])}"
-        f" | {toman(o['final_price'])} تومان"
+        f" | {toman(o['final_price'])} تومان" + (" | 💎 تتر" if o["pay_method"] == "usdt" or o["usdt_tx"] else "")
         for o in orders
     ] or ["—"]
     return "\n".join(lines)
@@ -566,6 +578,7 @@ ADMIN_COMMANDS = [
     ("applylimit", "اعمال محدودیت دستگاه روی اشتراک‌های قبلی"),
     ("ads", "نتیجه‌ی لینک‌های تبلیغ"),
     ("adlink", "ساختن لینک برای یه تبلیغ"),
+    ("usdtrate", "نرخ تتر برای پرداخت با تتر"),
     ("inbounds", "ورودی‌های پنل"),
 ]
 
@@ -624,4 +637,137 @@ def ads_report(rows: list[sqlite3.Row], days: int) -> str:
             f"{toman(int(r['sales']))} تومان"
         )
     lines += ["", "فروش یعنی جمع همه‌ی خریدها و تمدیدهای تأییدشده‌ی همین کاربرها. لینک تبلیغ جدید: /adlink"]
+    return "\n".join(lines)
+
+
+# ---- USDT (TRC20) payments ---------------------------------------------------------------------
+BTN_PAY_CARD = "💳 کارت به کارت"
+BTN_PAY_USDT = "💎 پرداخت با تتر"
+USDT_OFF = "پرداخت با تتر الان فعال نیست. لطفاً از کارت به کارت استفاده کن."
+USDT_ASSIGN_DONE = "این واریز یا این سفارش قبلاً رسیدگی شده."
+USDT_BACK = "✅ بررسی پرداخت‌های تتر دوباره کار می‌کنه و واریزهای این مدت هم بررسی می‌شن."
+USDT_RATE_USAGE = (
+    "فرمت درست: <code>/usdtrate 105000</code>\n"
+    "عدد، قیمت هر تتر به <b>تومانه</b> (نه ریال). <code>/usdtrate 0</code> پرداخت با تتر رو خاموش می‌کنه."
+)
+
+
+def usdt_payment(order_id: int, amount: int, toman_price: int, wallet: str, deadline: int, minutes: int) -> str:
+    value = usdt_text(amount)
+    return (
+        f"💎 <b>پرداخت با تتر (USDT)</b> | سفارش #{fa(order_id)}\n\n"
+        f"مبلغ دقیق: <code>{value}</code> USDT\n"
+        f"(معادل {toman(toman_price)} تومان)\n\n"
+        "به این آدرس، فقط روی شبکه‌ی <b>TRON (TRC20)</b>:\n"
+        f"<code>{html.escape(wallet)}</code>\n"
+        "(برای کپی، روی مبلغ و آدرس بزن)\n\n"
+        "⚠️ با شبکه‌های دیگه (مثل ERC20 یا BEP20) نفرست؛ پولت از دست می‌ره.\n"
+        f"⚠️ مبلغی که به این آدرس <b>می‌رسه</b> باید دقیقاً <b>{value}</b> باشه، چون ربات پرداختت رو از روی همین "
+        "مبلغ پیدا می‌کنه. اگه صرافی یا کیف پولت کارمزد رو از خود مبلغ کم می‌کنه، کارمزد رو هم بهش اضافه کن.\n"
+        f"⏳ تا ساعت {clock(deadline * 1000)} ({fa(minutes)} دقیقه) وقت داری.\n\n"
+        "بعد از واریز کار دیگه‌ای لازم نیست: معمولاً چند دقیقه بعد اشتراکت خودکار همین‌جا میاد.\n"
+        "اگه مبلغ دیگه‌ای فرستادی، اسکرین‌شات انتقال رو همین‌جا بفرست تا دستی بررسی بشه."
+    )
+
+
+def usdt_expired(order_id: int, hours: int) -> str:
+    return (
+        f"⌛️ مهلت پرداخت تتر برای سفارش #{fa(order_id)} تموم شد.\n\n"
+        "اگه هنوز چیزی نفرستادی، دیگه نفرست؛ اگه هنوز می‌خوای بخری، یه سفارش جدید بساز تا مبلغ از نو حساب بشه.\n"
+        f"اگه همین الان فرستادی، نگران نباش: تا {fa(hours)} ساعت، هر وقت همون مبلغ برسه اشتراکت خودکار ساخته می‌شه."
+    )
+
+
+def usdt_sale(caption: str, by: str | None = None) -> str:
+    head = (
+        f"💎 <b>واریز تتر به سفارش وصل شد و اشتراک تحویل شد</b> ({html.escape(by)})"
+        if by
+        else "💎 <b>پرداخت تتر رسید و اشتراک خودکار تحویل شد</b>"
+    )
+    return f"{head}\n\n{caption}"
+
+
+def usdt_after_delivery(caption: str) -> str:
+    return (
+        "💎 <b>واریز تتر برای سفارشی رسید که قبلاً تحویل شده بود</b>\n"
+        "مشتری بعد از انتخاب تتر، کارت به کارت رو زده بود. اگه دو بار پرداخت کرده، باهاش هماهنگ کن.\n\n"
+        f"{caption}"
+    )
+
+
+def usdt_paid_suffix(by: str | None = None) -> str:
+    return f"\n\n💎 با پرداخت تتر تأیید شد ({html.escape(by)})" if by else "\n\n💎 با پرداخت تتر خودکار تأیید شد"
+
+
+def usdt_assigned(order_id: int, by: str) -> str:
+    return f"\n\n✅ به سفارش #{fa(order_id)} وصل شد ({html.escape(by)})"
+
+
+def usdt_assign_button(order_id: int) -> str:
+    return f"✅ سفارش #{fa(order_id)}: تحویل بده"
+
+
+def usdt_unmatched(
+    amount: int, sender: str, paid_at: int, tx_id: str, candidates: list[tuple[sqlite3.Row, sqlite3.Row | None]]
+) -> str:
+    lines = [
+        "💎 <b>یه واریز تتر رسید که با هیچ سفارشی جور نشد</b>",
+        "",
+        f"💰 مبلغ: <code>{usdt_text(amount)}</code> USDT",
+        f"👛 از: <code>{html.escape(sender or '؟')}</code>",
+        f"🕒 {jalali_date(paid_at)} ساعت {clock(paid_at)}",
+        f'🔗 <a href="{tronscan_link(tx_id)}">تراکنش در Tronscan</a>',
+        "",
+    ]
+    if candidates:
+        lines.append("سفارش‌های باز تتر، به ترتیب نزدیک‌ترین مبلغ:")
+        for order, user in candidates:
+            who = html.escape(person(user)) if user is not None else f"<code>{order['tg_id']}</code>"
+            lines.append(f"• #{fa(order['id'])} | {who} | باید <code>{usdt_text(order['usdt_amount'])}</code> می‌رسید")
+        lines += [
+            "",
+            "اگه این واریز مال یکی از این سفارش‌هاست (مثلاً صرافی کارمزد رو از مبلغ کم کرده)، "
+            "دکمه‌ی همون سفارش رو بزن تا اشتراکش تحویل بشه.",
+        ]
+    else:
+        lines.append("الان سفارش باز تتری نیست. اگه مشتری پیام داد، با /user و /give کارش رو راه بنداز.")
+    return "\n".join(lines)
+
+
+def usdt_trouble(error: str) -> str:
+    return (
+        "⚠️ <b>بررسی پرداخت‌های تتر الان کار نمی‌کنه</b>\n"
+        f"<code>{html.escape(error)}</code>\n\n"
+        "تا وقتی درست بشه، پرداخت‌های تتر خودکار تأیید نمی‌شن؛ بعدش واریزهای این مدت خودکار بررسی می‌شن. "
+        "اگه زیاد طول کشید، یه کلید رایگان از trongrid.io بگیر و با <code>bash install.sh usdt</code> واردش کن."
+    )
+
+
+def usdt_rate_info(
+    rate: int, updated_at: int | None, wallet_set: bool, example: tuple[str, int, int] | None
+) -> str:
+    if rate <= 0:
+        lines = ["💎 پرداخت با تتر <b>خاموشه</b>."]
+        if wallet_set:
+            lines.append("برای روشن کردن، قیمت هر تتر رو به تومان بفرست، مثلاً <code>/usdtrate 105000</code>")
+        else:
+            lines.append("اول روی سرور آدرس کیف پول رو تنظیم کن: <code>bash install.sh usdt</code>")
+        return "\n".join(lines)
+    lines = [f"💎 نرخ تتر: <b>{toman(rate)} تومان</b>"]
+    if updated_at:
+        lines.append(f"🕒 تنظیم‌شده: {jalali_date(updated_at * 1000)} ساعت {clock(updated_at * 1000)}")
+    if example:
+        title, price, amount = example
+        lines.append(f"مثلاً «{html.escape(title)}» ({toman(price)} تومان) می‌شه <code>{usdt_text(amount)}</code> USDT.")
+    if rate >= 1_000_000:
+        lines.append("⚠️ این عدد خیلی بزرگه. مطمئنی به تومانه، نه ریال؟")
+    lines.append("")
+    if wallet_set:
+        lines.append("✅ دکمه‌ی «پرداخت با تتر» برای مشتری‌ها فعاله.")
+    else:
+        lines.append(
+            "⚠️ آدرس کیف پول (USDT_WALLET) هنوز تنظیم نشده، پس دکمه‌ی تتر نشون داده نمی‌شه. "
+            "روی سرور بزن: <code>bash install.sh usdt</code>"
+        )
+    lines.append("نرخ تازه: <code>/usdtrate عدد</code> | خاموش کردن: <code>/usdtrate 0</code>")
     return "\n".join(lines)

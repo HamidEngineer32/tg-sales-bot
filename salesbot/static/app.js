@@ -207,6 +207,8 @@
 
   /* ---- state ------------------------------------------------------------------------------------- */
   let data = null;
+  const payHint = () =>
+    data && data.usdt ? "پرداخت کارت‌به‌کارت یا با تتر، توی چت ربات انجام می‌شه." : "پرداخت کارت‌به‌کارت توی چت ربات انجام می‌شه.";
   let tab = "subs";
   let busy = false;
   let loadedAt = 0;
@@ -533,7 +535,7 @@
           ),
         ),
       ),
-      h("p", { class: "hint", text: "پرداخت کارت‌به‌کارت توی چت ربات انجام می‌شه." }),
+      h("p", { class: "hint", text: payHint() }),
     );
   };
 
@@ -659,7 +661,7 @@
   };
 
   const renderBuy = () => {
-    const items = [heading("خرید اشتراک"), h("p", { class: "lead", text: "پلنت رو انتخاب کن؛ پرداخت کارت‌به‌کارت توی چت ربات انجام می‌شه." })];
+    const items = [heading("خرید اشتراک"), h("p", { class: "lead", text: "پلنت رو انتخاب کن؛ " + payHint() })];
     if (data.trial.available) {
       items.push(
         h(

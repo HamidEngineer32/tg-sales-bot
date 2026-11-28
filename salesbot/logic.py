@@ -1,4 +1,5 @@
-"""Business rules: discounts, creating and renewing panel clients, trials, referral rewards, reminders."""
+"""Business rules: discounts, creating and renewing panel clients, trials, referral rewards, reminders,
+and the amounts of USDT payments."""
 
 from __future__ import annotations
 
@@ -11,12 +12,21 @@ from dataclasses import dataclass
 from .config import Config
 from .db import DB
 from .panel import Panel, PanelError
+from .tron import CENT, usdt_for_toman
 from .utils import DAY_MS, GB, now_ms, random_code, random_id
 
 log = logging.getLogger(__name__)
 
 REFERRAL_CODE_DAYS = 60
 RENEWAL_CODE_PREFIX = "T"  # referral rewards start with R, so the two never mix
+
+# USDT payments: the customer has USDT_MINUTES to pay the order's amount. A payment that arrives later,
+# up to USDT_WATCH_HOURS after the amount was given, is still matched to the order, so the amount stays
+# reserved for that long. Amounts of open orders differ by at least a cent.
+USDT_RATE_KEY = "usdt_rate"  # settings key: Toman per USDT, set by the admins with /usdtrate
+USDT_MINUTES = 60
+USDT_WATCH_HOURS = 24
+USDT_SLOTS = 100  # how many cents above the price an amount may go to stay unique
 
 
 class ShopError(Exception):
@@ -233,6 +243,38 @@ class Shop:
         except Exception:
             self.db.release_trial(tg_id)
             raise
+
+    # ---- USDT payments -----------------------------------------------------
+    def usdt_rate(self) -> int:
+        """Toman per USDT set with /usdtrate; 0 = not set."""
+        row = self.db.get_setting(USDT_RATE_KEY)
+        return int(row["value"]) if row is not None else 0
+
+    def usdt_ready(self) -> bool:
+        return bool(self.cfg.usdt_wallet) and self.usdt_rate() > 0
+
+    @staticmethod
+    def usdt_deadline(order: sqlite3.Row) -> int:
+        return int(order["usdt_at"] or 0) + USDT_MINUTES * 60
+
+    def usdt_quote_open(self, order: sqlite3.Row) -> bool:
+        """The order already has a USDT amount and the customer still has time to pay it."""
+        return order["usdt_amount"] is not None and order["usdt_tx"] is None and self.usdt_deadline(order) > time.time()
+
+    def quote_usdt(self, order: sqlite3.Row) -> int | None:
+        """Give the order a USDT amount (micro-USDT) that no other unpaid order has, so the payment can be
+        recognised on the chain by its amount alone. None if the order can't take one now."""
+        rate = self.usdt_rate()
+        if rate <= 0 or int(order["final_price"]) <= 0:
+            return None
+        base = usdt_for_toman(int(order["final_price"]), rate)
+        taken = self.db.reserved_usdt_amounts(int(time.time()) - USDT_WATCH_HOURS * 3600, except_order=order["id"])
+        for step in range(USDT_SLOTS):
+            amount = base + step * CENT
+            if amount not in taken:
+                return amount if self.db.set_usdt_quote(order["id"], amount) else None
+        log.error("no free USDT amount for order %s near %s", order["id"], base)
+        return None
 
     # ---- orders ------------------------------------------------------------
     async def fulfil(self, order_id: int, admin_id: int | None) -> Fulfilment:

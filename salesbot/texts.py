@@ -66,7 +66,9 @@ ADMIN_HELP = (
     "/plans  لیست پلن‌ها\n"
     "/addplan  عنوان | حجم (گیگ) | مدت (روز) | قیمت (تومان)\n"
     "مثال: <code>/addplan یک‌ماهه ۵۰ گیگ | 50 | 30 | 150000</code>\n"
-    "/delplan  شماره‌ی پلن\n\n"
+    "/delplan  شماره‌ی پلن\n"
+    "/editplan  شماره: ویرایش حجم، مدت، قیمت یا عنوان پلن\n"
+    "ویرایش سریع: <code>/editplan 3 حجم 60 قیمت 180000</code>\n\n"
     "/codes  کدهای تخفیف\n"
     "/addcode  کد درصد [تعداد استفاده] [مهلت به روز]\n"
     "مثال: <code>/addcode YALDA 20 100 7</code>\n"
@@ -309,7 +311,61 @@ def plans_text(plans: list[sqlite3.Row]) -> str:
         lines.append(
             f"#{p['id']}: {html.escape(p['title'])} | {fmt_gb(float(p['gb']))} | {fa(p['days'])} روز | {toman(p['price'])} تومان{status}"
         )
+    lines += ["", "✏️ برای ویرایش، دکمه‌ی همون پلن رو بزن."]
     return "\n".join(lines)
+
+
+# ---- plan editor (admins) ----------------------------------------------------------------------
+PLAN_FIELD_BUTTONS = {"gb": "📊 حجم", "price": "💰 قیمت", "days": "⏳ مدت", "title": "✏️ عنوان"}
+# words accepted in "/editplan 3 حجم 60 قیمت 180000"
+PLAN_FIELD_WORDS = {
+    "حجم": "gb", "گیگ": "gb", "gb": "gb",
+    "قیمت": "price", "price": "price",
+    "مدت": "days", "روز": "days", "days": "days",
+}
+EDITPLAN_USAGE = (
+    "فرمت درست:\n"
+    "<code>/editplan شماره</code>  ویرایش با دکمه\n"
+    "<code>/editplan شماره حجم 60 قیمت 180000</code>  ویرایش سریع (حجم، مدت یا قیمت)\n\n"
+    "شماره‌ی پلن‌ها رو با /plans ببین."
+)
+PLAN_NOT_FOUND = "پلنی با این شماره نیست. شماره‌ها رو با /plans ببین."
+PLAN_BAD_VALUE = (
+    "این مقدار درست نیست. حجم و مدت باید بیشتر از صفر باشن و قیمت صفر یا بیشتر. "
+    "دوباره بفرست، یا برای لغو /cancel رو بزن."
+)
+PLAN_SAVED = "✅ ذخیره شد."
+PLAN_EDITOR_CLOSED = "✏️ ویرایش پلن بسته شد."
+
+
+def plan_editor(plan: sqlite3.Row) -> str:
+    state = "✅ فعال (توی لیست خرید هست)" if plan["active"] else "🚫 غیرفعال (توی لیست خرید نیست)"
+    return (
+        f"✏️ <b>ویرایش پلن #{fa(plan['id'])}</b>\n\n"
+        f"📦 عنوان: {html.escape(plan['title'])}\n"
+        f"📊 حجم: {fmt_gb(float(plan['gb']))}\n"
+        f"⏳ مدت: {fa(plan['days'])} روز\n"
+        f"💰 قیمت: {toman(int(plan['price']))} تومان\n"
+        f"وضعیت: {state}\n\n"
+        "تغییرها روی اشتراک‌های فروخته‌شده اثر ندارن، و سفارش‌هایی که قبلاً ثبت شدن با همون چیزی که مشتری دیده انجام می‌شن.\n\n"
+        "چی رو عوض کنم؟"
+    )
+
+
+def plan_ask(plan: sqlite3.Row, field: str) -> str:
+    current = {
+        "gb": fmt_gb(float(plan["gb"])),
+        "price": f"{toman(int(plan['price']))} تومان",
+        "days": f"{fa(plan['days'])} روز",
+        "title": html.escape(plan["title"]),
+    }[field]
+    ask = {
+        "gb": "حجم جدید رو به گیگ بفرست، مثلاً <code>60</code>",
+        "price": "قیمت جدید رو به تومان بفرست، مثلاً <code>180000</code>",
+        "days": "مدت جدید رو به روز بفرست، مثلاً <code>30</code>",
+        "title": "عنوان جدید رو بفرست",
+    }[field]
+    return f"✏️ پلن #{fa(plan['id'])}: {ask}.\nالان: {current}\n\nبرای لغو /cancel رو بزن."
 
 
 def codes_text(codes: list[sqlite3.Row]) -> str:

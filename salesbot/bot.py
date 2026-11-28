@@ -46,6 +46,29 @@ Ctx = ContextTypes.DEFAULT_TYPE
 DEEP_LINK = re.compile(r"(buy_\d+|renew_\d+(_\d+)?|trial)")
 # Buttons only staff (admins and reviewers) may press: subscriptions made or renewed by hand
 STAFF_ACTIONS = {"give", "givep", "giveok", "mren", "mrenp", "mrenok", "slink", "staffx"}
+# Plan editor buttons (admins only)
+PLAN_ACTIONS = {"pe", "pef", "pet", "pex"}
+
+
+def parse_plan_value(field: str, raw: str) -> float | int | str | None:
+    """A new plan value typed by an admin, or None if it is not valid."""
+    if field == "title":
+        title = raw.strip()
+        return title if 0 < len(title) <= 64 else None
+    text = en_digits(raw.strip()).replace("٫", ".")
+    try:
+        if field == "gb":
+            gb = float(text)
+            return gb if 0 < gb <= 100000 else None
+        if field == "days":
+            days = int(text)
+            return days if 0 < days <= 3650 else None
+        if field == "price":
+            price = int(text.replace(",", "").replace("٬", ""))
+            return price if price >= 0 else None
+    except ValueError:
+        return None
+    return None
 CANCEL_BUTTON = ("❌ انصراف", "staffx")
 
 
@@ -91,6 +114,7 @@ class SalesBot:
             "plans": self.cmd_plans,
             "addplan": self.cmd_addplan,
             "delplan": self.cmd_delplan,
+            "editplan": self.cmd_editplan,
             "codes": self.cmd_codes,
             "addcode": self.cmd_addcode,
             "delcode": self.cmd_delcode,
@@ -284,6 +308,9 @@ class SalesBot:
         if handler is None and state == "code":
             await self._apply_code(update, context, text)
             return
+        if handler is None and state == "planedit" and self.cfg.is_admin(user_id):
+            await self._save_plan_value(update, context, text)
+            return
         if handler is None and state == "broadcast" and self.cfg.is_admin(user_id):
             await self._broadcast_preview(update, context)
             return
@@ -426,6 +453,8 @@ class SalesBot:
                 await self._cb_decide(update, context, int(rest), approve=(action == "ok"))
             elif action in STAFF_ACTIONS and self.cfg.is_staff(user_id):
                 await self._cb_staff(update, context, action, rest)
+            elif action in PLAN_ACTIONS and self.cfg.is_admin(user_id):
+                await self._cb_plan(update, context, action, rest)
             elif action == "bc" and self.cfg.is_admin(user_id):
                 await self._cb_broadcast(update, context, rest)
             else:
@@ -461,7 +490,10 @@ class SalesBot:
     def _create_order(self, user_id: int, plan_id: int, service_id: int | None) -> sqlite3.Row:
         plan = self.db.get_plan(plan_id)
         kind = "new" if service_id is None else "renew"
-        return self.db.get_order(self.db.create_order(user_id, plan_id, kind, int(plan["price"]), service_id))
+        order_id = self.db.create_order(
+            user_id, plan_id, kind, int(plan["price"]), service_id, gb=float(plan["gb"]), days=int(plan["days"])
+        )
+        return self.db.get_order(order_id)
 
     async def _post_order(self, bot: Bot, chat_id: int, order: sqlite3.Row) -> None:
         plan = self.db.get_plan(order["plan_id"])
@@ -651,7 +683,7 @@ class SalesBot:
     async def _deliver(self, context: Ctx, order_id: int, admin_id: int | None) -> None:
         result = await self.shop.fulfil(order_id, admin_id)
         order = self.db.get_order(order_id)
-        plan = self.db.get_plan(order["plan_id"])
+        plan = self._as_ordered(self.db.get_plan(order["plan_id"]), order)
         link = self.shop.sub_link(result.service)
         text = T.service_ready(plan, link, renewed=not result.created, devices=self.cfg.ip_limit)
         # The order is already approved at this point, so a failed message must not undo it:
@@ -781,7 +813,103 @@ class SalesBot:
             await self._notify_staff(context.bot, order["id"], only=update.effective_user.id)
 
     async def cmd_plans(self, update: Update, context: Ctx) -> None:
-        await update.effective_message.reply_text(T.plans_text(self.db.list_plans(active_only=False)), parse_mode=HTML)
+        plans = self.db.list_plans(active_only=False)
+        markup = inline([[(f"✏️ #{p['id']} {p['title']}", f"pe:{p['id']}")] for p in plans]) if plans else None
+        await update.effective_message.reply_text(T.plans_text(plans), parse_mode=HTML, reply_markup=markup)
+
+    @staticmethod
+    def _as_ordered(plan: sqlite3.Row | None, order: sqlite3.Row) -> dict | None:
+        """The plan as the customer saw it when ordering; the admin may have edited it since."""
+        if plan is None:
+            return None
+        shown = dict(plan)
+        if order["gb"] is not None:
+            shown["gb"] = order["gb"]
+        if order["days"] is not None:
+            shown["days"] = order["days"]
+        return shown
+
+    def _plan_buttons(self, plan: sqlite3.Row) -> InlineKeyboardMarkup:
+        pid = plan["id"]
+        toggle = "🚫 غیرفعال کن" if plan["active"] else "✅ فعال کن"
+        return inline(
+            [
+                [(T.PLAN_FIELD_BUTTONS["gb"], f"pef:{pid}:gb"), (T.PLAN_FIELD_BUTTONS["price"], f"pef:{pid}:price")],
+                [(T.PLAN_FIELD_BUTTONS["days"], f"pef:{pid}:days"), (T.PLAN_FIELD_BUTTONS["title"], f"pef:{pid}:title")],
+                [(toggle, f"pet:{pid}"), ("✖️ بستن", "pex")],
+            ]
+        )
+
+    async def _show_plan_editor(self, message: Message, plan: sqlite3.Row, saved: bool = False) -> None:
+        text = (T.PLAN_SAVED + "\n\n" if saved else "") + T.plan_editor(plan)
+        await message.reply_text(text, parse_mode=HTML, reply_markup=self._plan_buttons(plan))
+
+    async def cmd_editplan(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        args = [en_digits(a) for a in context.args]
+        if not args or not args[0].lstrip("#").isdigit() or len(args) % 2 == 0:
+            await message.reply_text(T.EDITPLAN_USAGE, parse_mode=HTML)
+            return
+        plan = self.db.get_plan(int(args[0].lstrip("#")))
+        if plan is None:
+            await message.reply_text(T.PLAN_NOT_FOUND)
+            return
+        changes = {}
+        for word, raw in zip(args[1::2], args[2::2]):
+            field = T.PLAN_FIELD_WORDS.get(word.lower())
+            value = parse_plan_value(field, raw) if field else None
+            if value is None:
+                await message.reply_text(T.EDITPLAN_USAGE, parse_mode=HTML)
+                return
+            changes[field] = value
+        for field, value in changes.items():
+            self.db.update_plan(plan["id"], field, value)
+        await self._show_plan_editor(message, self.db.get_plan(plan["id"]), saved=bool(changes))
+
+    async def _save_plan_value(self, update: Update, context: Ctx, text: str) -> None:
+        plan_id, field = context.user_data.get("plan_edit", (None, None))
+        plan = self.db.get_plan(plan_id) if plan_id else None
+        if plan is None:
+            context.user_data.pop("state", None)
+            await update.message.reply_text(T.PLAN_NOT_FOUND)
+            return
+        value = parse_plan_value(field, text)
+        if value is None:
+            await update.message.reply_text(T.PLAN_BAD_VALUE)  # stay in this state so the admin can retry
+            return
+        self.db.update_plan(plan_id, field, value)
+        context.user_data.pop("state", None)
+        context.user_data.pop("plan_edit", None)
+        await self._show_plan_editor(update.message, self.db.get_plan(plan_id), saved=True)
+
+    async def _cb_plan(self, update: Update, context: Ctx, action: str, rest: str) -> None:
+        query = update.callback_query
+        if action == "pex":
+            context.user_data.pop("state", None)
+            context.user_data.pop("plan_edit", None)
+            await query.answer()
+            await self._edit(query, T.PLAN_EDITOR_CLOSED)
+            return
+        plan_id, _, field = rest.partition(":")
+        plan = self.db.get_plan(int(plan_id))
+        if plan is None:
+            await query.answer(T.PLAN_NOT_FOUND, show_alert=True)
+            return
+        if action == "pe":
+            await query.answer()
+            await self._show_plan_editor(query.message, plan)
+        elif action == "pet":
+            self.db.set_plan_active(plan["id"], not plan["active"])
+            plan = self.db.get_plan(plan["id"])
+            await query.answer("✅ فعال شد" if plan["active"] else "🚫 غیرفعال شد")
+            await self._edit(query, T.plan_editor(plan), self._plan_buttons(plan))
+        elif field in T.PLAN_FIELD_BUTTONS:
+            context.user_data["state"] = "planedit"
+            context.user_data["plan_edit"] = (plan["id"], field)
+            await query.answer()
+            await query.message.reply_text(T.plan_ask(plan, field), parse_mode=HTML)
+        else:
+            raise ValueError(field)
 
     async def cmd_addplan(self, update: Update, context: Ctx) -> None:
         raw = update.effective_message.text.partition(" ")[2]

@@ -33,6 +33,8 @@ CREATE TABLE IF NOT EXISTS orders (
     price           INTEGER NOT NULL,
     final_price     INTEGER NOT NULL,
     discount_code   TEXT,
+    gb              REAL,                       -- size and length promised when the order was made
+    days            INTEGER,
     status          TEXT NOT NULL,              -- draft, awaiting_receipt, pending, processing, approved, rejected, cancelled
     receipt_file_id TEXT,
     receipt_kind    TEXT,                       -- 'photo' or 'document'
@@ -98,6 +100,14 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add the columns that databases made by older versions don't have yet."""
+        order_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(orders)")}
+        for column, kind in (("gb", "REAL"), ("days", "INTEGER")):
+            if column not in order_columns:
+                self.conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {kind}")
 
     def dump_bytes(self) -> bytes:
         """A consistent copy of the whole database as an SQLite file image (for backups)."""
@@ -170,12 +180,29 @@ class DB:
     def deactivate_plan(self, plan_id: int) -> bool:
         return self._run("UPDATE plans SET active = 0 WHERE id = ?", (plan_id,)).rowcount == 1
 
+    def set_plan_active(self, plan_id: int, active: bool) -> None:
+        self._run("UPDATE plans SET active = ? WHERE id = ?", (int(active), plan_id))
+
+    def update_plan(self, plan_id: int, field: str, value: object) -> None:
+        if field not in {"title", "gb", "days", "price"}:
+            raise ValueError(f"not a plan field: {field}")
+        self._run(f"UPDATE plans SET {field} = ? WHERE id = ?", (value, plan_id))
+
     # ---- orders ------------------------------------------------------------
-    def create_order(self, tg_id: int, plan_id: int, kind: str, price: int, service_id: int | None = None) -> int:
+    def create_order(
+        self,
+        tg_id: int,
+        plan_id: int,
+        kind: str,
+        price: int,
+        service_id: int | None = None,
+        gb: float | None = None,
+        days: int | None = None,
+    ) -> int:
         return self._run(
-            "INSERT INTO orders (tg_id, plan_id, kind, service_id, price, final_price, status, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, 'draft', ?)",
-            (tg_id, plan_id, kind, service_id, price, price, _now()),
+            "INSERT INTO orders (tg_id, plan_id, kind, service_id, price, final_price, gb, days, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)",
+            (tg_id, plan_id, kind, service_id, price, price, gb, days, _now()),
         ).lastrowid
 
     def get_order(self, order_id: int) -> sqlite3.Row | None:

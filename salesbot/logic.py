@@ -157,12 +157,17 @@ class Shop:
         service_id = self.db.add_service(tg_id, email, sub_id, plan_id, is_trial=trial)
         return self.db.get_service(service_id)
 
-    async def renew_service(self, service: sqlite3.Row, plan: sqlite3.Row) -> None:
+    async def renew_service(
+        self, service: sqlite3.Row, plan: sqlite3.Row, gb: float | None = None, days: int | None = None
+    ) -> None:
+        """Refill and extend a subscription. gb and days default to the plan's (orders pass what they promised)."""
         email = service["email"]
+        gb = float(plan["gb"]) if gb is None else gb
+        days = int(plan["days"]) if days is None else days
         client = await self.panel.get_client(email)
         changes = {
-            "expiryTime": renewed_expiry(int(client.get("expiryTime") or 0), int(plan["days"]), now_ms()),
-            "totalGB": int(float(plan["gb"]) * GB),
+            "expiryTime": renewed_expiry(int(client.get("expiryTime") or 0), days, now_ms()),
+            "totalGB": int(gb * GB),
             "enable": True,
         }
         if self.cfg.ip_limit > 0 and not int(client.get("limitIp") or 0):
@@ -173,7 +178,7 @@ class Shop:
 
     async def give(self, tg_id: int, gb: float, days: int, plan_id: int | None, staff_id: int) -> sqlite3.Row:
         """A subscription made by hand (a cash payment, a gift), kept as a free order for the record."""
-        order_id = self.db.create_order(tg_id, plan_id or 0, "manual", 0)
+        order_id = self.db.create_order(tg_id, plan_id or 0, "manual", 0, gb=gb, days=days)
         try:
             service = await self.create_service(
                 tg_id, gb, days, plan_id, label=str(order_id), comment=f"manual {order_id} by {staff_id}"
@@ -186,7 +191,9 @@ class Shop:
 
     async def renew_by_hand(self, service: sqlite3.Row, plan: sqlite3.Row, staff_id: int) -> None:
         """Renew without payment in the bot, kept as a free order for the record."""
-        order_id = self.db.create_order(service["tg_id"], plan["id"], "manual_renew", 0, service["id"])
+        order_id = self.db.create_order(
+            service["tg_id"], plan["id"], "manual_renew", 0, service["id"], gb=float(plan["gb"]), days=int(plan["days"])
+        )
         try:
             await self.renew_service(service, plan)
         except Exception:
@@ -234,17 +241,18 @@ class Shop:
         if plan is None:
             self.db.move_order(order_id, "pending", ("processing",))
             raise ShopError("پلن این سفارش پیدا نشد.")
+        # What the customer saw when ordering, even if the admin has edited the plan since.
+        gb = float(order["gb"] if order["gb"] is not None else plan["gb"])
+        days = int(order["days"] if order["days"] is not None else plan["days"])
         try:
             if order["kind"] == "renew":
                 service = self.db.get_service(order["service_id"])
                 if service is None:
                     raise ShopError("اشتراکی که قرار بود تمدید بشه پیدا نشد.")
-                await self.renew_service(service, plan)
+                await self.renew_service(service, plan, gb, days)
                 created = False
             else:
-                service = await self.create_service(
-                    order["tg_id"], float(plan["gb"]), int(plan["days"]), plan["id"], label=str(order_id)
-                )
+                service = await self.create_service(order["tg_id"], gb, days, plan["id"], label=str(order_id))
                 created = True
         except (PanelError, ShopError):
             self.db.move_order(order_id, "pending", ("processing",))

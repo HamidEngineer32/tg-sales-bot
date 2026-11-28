@@ -1,0 +1,219 @@
+"""Business rules: discounts, creating and renewing panel clients, trials, referral rewards, reminders."""
+
+from __future__ import annotations
+
+import logging
+import math
+import sqlite3
+import time
+from dataclasses import dataclass
+
+from .config import Config
+from .db import DB
+from .panel import Panel, PanelError
+from .utils import DAY_MS, GB, now_ms, random_code, random_id
+
+log = logging.getLogger(__name__)
+
+REFERRAL_CODE_DAYS = 60
+
+
+class ShopError(Exception):
+    """An error with a message that is safe to show to the user."""
+
+
+@dataclass
+class ServiceStatus:
+    total: int  # bytes, 0 = unlimited
+    used: int
+    remaining: int | None
+    expiry: int  # ms: >0 absolute, <0 starts after first use (duration), 0 = never
+    enabled: bool
+    active: bool
+    days_left: int | None
+    delayed_days: int | None
+
+
+@dataclass
+class Fulfilment:
+    service: sqlite3.Row
+    created: bool
+    referral: tuple[int, str] | None  # (referrer tg id, reward code)
+
+
+def apply_discount(price: int, percent: int) -> int:
+    percent = max(0, min(100, percent))
+    return max(0, price - price * percent // 100)
+
+
+def renewed_expiry(current: int, days: int, now: int) -> int:
+    """New expiry after adding `days`.
+
+    current < 0: not started yet (starts on first use) -> lengthen the delayed period.
+    current == 0 or already expired: start from now.
+    otherwise: extend from the current expiry.
+    """
+    add = days * DAY_MS
+    if current < 0:
+        return current - add
+    if current == 0 or current <= now:
+        return now + add
+    return current + add
+
+
+def compute_status(traffic: dict, now: int) -> ServiceStatus:
+    used = int(traffic.get("up") or 0) + int(traffic.get("down") or 0)
+    total = int(traffic.get("total") or 0)
+    expiry = int(traffic.get("expiryTime") or 0)
+    enabled = bool(traffic.get("enable", True))
+    remaining = max(total - used, 0) if total > 0 else None
+    days_left = math.ceil((expiry - now) / DAY_MS) if expiry > 0 else None
+    if days_left is not None:
+        days_left = max(days_left, 0)
+    delayed_days = round(-expiry / DAY_MS) if expiry < 0 else None
+    expired = expiry > 0 and expiry <= now
+    depleted = total > 0 and used >= total
+    return ServiceStatus(
+        total=total,
+        used=used,
+        remaining=remaining,
+        expiry=expiry,
+        enabled=enabled,
+        active=enabled and not expired and not depleted,
+        days_left=days_left,
+        delayed_days=delayed_days,
+    )
+
+
+def reminder_reason(status: ServiceStatus, reminded_at: int, now_s: int) -> str | None:
+    """Why the user should be reminded to renew, or None. Limits how often reminders repeat."""
+    since = now_s - reminded_at
+    if not status.active:
+        return "ended" if since > 7 * 86400 else None
+    if since < 86400:
+        return None
+    if status.days_left is not None and status.days_left <= 3:
+        return "days"
+    if status.remaining is not None and status.total > 0 and status.remaining <= max(GB, status.total // 10):
+        return "traffic"
+    return None
+
+
+class Shop:
+    def __init__(self, cfg: Config, db: DB, panel: Panel):
+        self.cfg = cfg
+        self.db = db
+        self.panel = panel
+
+    def sub_link(self, service: sqlite3.Row) -> str:
+        return self.cfg.sub_url_prefix + service["sub_id"]
+
+    # ---- discounts ---------------------------------------------------------
+    def check_code(self, code: str, tg_id: int) -> int:
+        """Return the discount percent for `code`, or raise ShopError with the reason."""
+        row = self.db.get_code(code.strip())
+        if row is None or not row["active"]:
+            raise ShopError("این کد تخفیف وجود نداره.")
+        if row["owner_id"] is not None and row["owner_id"] != tg_id:
+            raise ShopError("این کد تخفیف مال یه کاربر دیگه‌ست.")
+        if row["expires_at"] is not None and row["expires_at"] < time.time():
+            raise ShopError("مهلت استفاده از این کد تموم شده.")
+        if row["max_uses"] and row["used"] >= row["max_uses"]:
+            raise ShopError("ظرفیت استفاده از این کد پر شده.")
+        if self.db.code_used_by(row["code"], tg_id):
+            raise ShopError("قبلاً از این کد استفاده کردی.")
+        return int(row["percent"])
+
+    # ---- panel operations --------------------------------------------------
+    def _require_inbounds(self) -> None:
+        if not self.cfg.inbound_ids:
+            raise ShopError("ربات هنوز کامل تنظیم نشده (INBOUND_IDS خالیه). لطفاً به پشتیبانی خبر بده.")
+
+    async def create_service(
+        self, tg_id: int, gb: float, days: int, plan_id: int | None, label: str, trial: bool = False
+    ) -> sqlite3.Row:
+        self._require_inbounds()
+        email = f"{self.cfg.client_prefix}{tg_id}_{label}"
+        sub_id = random_id(16)
+        expiry = now_ms() + days * DAY_MS if trial else -days * DAY_MS
+        client = {
+            "email": email,
+            "subId": sub_id,
+            "enable": True,
+            "totalGB": int(gb * GB),
+            "expiryTime": expiry,
+            "limitIp": 0,
+            "tgId": tg_id,
+            "comment": "trial" if trial else f"order {label}",
+        }
+        await self.panel.add_client(client, self.cfg.inbound_ids)
+        service_id = self.db.add_service(tg_id, email, sub_id, plan_id, is_trial=trial)
+        return self.db.get_service(service_id)
+
+    async def renew_service(self, service: sqlite3.Row, plan: sqlite3.Row) -> None:
+        email = service["email"]
+        client = await self.panel.get_client(email)
+        client["expiryTime"] = renewed_expiry(int(client.get("expiryTime") or 0), int(plan["days"]), now_ms())
+        client["totalGB"] = int(float(plan["gb"]) * GB)
+        client["enable"] = True
+        await self.panel.reset_traffic(email)
+        await self.panel.update_client(email, client)
+        self.db.set_service_plan(service["id"], plan["id"])
+
+    async def status(self, service: sqlite3.Row) -> ServiceStatus:
+        return compute_status(await self.panel.traffic(service["email"]), now_ms())
+
+    async def create_trial(self, tg_id: int) -> sqlite3.Row:
+        if not self.db.take_trial(tg_id):
+            raise ShopError("قبلاً اکانت تست گرفتی. برای ادامه یکی از پلن‌ها رو بخر.")
+        try:
+            return await self.create_service(
+                tg_id, self.cfg.trial_gb, self.cfg.trial_days, None, label="trial", trial=True
+            )
+        except Exception:
+            self.db.release_trial(tg_id)
+            raise
+
+    # ---- orders ------------------------------------------------------------
+    async def fulfil(self, order_id: int, admin_id: int | None) -> Fulfilment:
+        """Deliver an order that is in 'processing'. On failure the order goes back to 'pending'."""
+        order = self.db.get_order(order_id)
+        plan = self.db.get_plan(order["plan_id"])
+        if plan is None:
+            self.db.move_order(order_id, "pending", ("processing",))
+            raise ShopError("پلن این سفارش پیدا نشد.")
+        try:
+            if order["kind"] == "renew":
+                service = self.db.get_service(order["service_id"])
+                if service is None:
+                    raise ShopError("اشتراکی که قرار بود تمدید بشه پیدا نشد.")
+                await self.renew_service(service, plan)
+                created = False
+            else:
+                service = await self.create_service(
+                    order["tg_id"], float(plan["gb"]), int(plan["days"]), plan["id"], label=str(order_id)
+                )
+                created = True
+        except (PanelError, ShopError):
+            self.db.move_order(order_id, "pending", ("processing",))
+            raise
+        self.db.finish_order(order_id, "approved", admin_id, service["id"])
+        if order["discount_code"]:
+            self.db.record_code_use(order["discount_code"], order["tg_id"], order_id)
+        referral = self.reward_referrer(order["tg_id"]) if order["final_price"] > 0 else None
+        return Fulfilment(service=self.db.get_service(service["id"]), created=created, referral=referral)
+
+    def reward_referrer(self, tg_id: int) -> tuple[int, str] | None:
+        """On a referred user's first paid order, give the referrer a one-time discount code."""
+        if self.cfg.referral_percent <= 0 or self.db.paid_orders_count(tg_id) != 1:
+            return None
+        referrer = self.db.claim_referral_reward(tg_id)
+        if referrer is None:
+            return None
+        for _ in range(5):
+            code = random_code("R")
+            expires = int(time.time()) + REFERRAL_CODE_DAYS * 86400
+            if self.db.add_code(code, self.cfg.referral_percent, max_uses=1, expires_at=expires, owner_id=referrer):
+                return referrer, code
+        log.error("could not create a unique referral code for %s", referrer)
+        return None

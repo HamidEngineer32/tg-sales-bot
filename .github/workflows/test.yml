@@ -1,0 +1,27 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install
+        run: pip install -r requirements.txt pytest==8.3.3
+
+      - name: unit and flow tests
+        run: python -m pytest -q
+
+      - name: shellcheck
+        run: shellcheck -s bash install.sh

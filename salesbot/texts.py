@@ -1,0 +1,272 @@
+"""All user-facing text (Persian). Edit here to change wording."""
+
+from __future__ import annotations
+
+import html
+import sqlite3
+
+from .logic import ServiceStatus
+from .utils import fa, fmt_bytes, fmt_gb, jalali_date, toman
+
+# ---- main menu buttons ------------------------------------------------------
+BTN_BUY = "🛒 خرید اشتراک"
+BTN_MY = "📦 اشتراک‌های من"
+BTN_TRIAL = "🎁 اکانت تست"
+BTN_REF = "👥 معرفی دوستان"
+BTN_GUIDE = "📚 آموزش اتصال"
+BTN_SUPPORT = "💬 پشتیبانی"
+BTN_ADMIN = "⚙️ مدیریت"
+
+# ---- fixed messages ---------------------------------------------------------
+JOIN_REQUIRED = "برای استفاده از ربات، اول عضو کانال ما شو و بعد «✅ عضو شدم» رو بزن."
+NOT_JOINED_YET = "هنوز عضو کانال نشدی. اول عضو شو، بعد دوباره «✅ عضو شدم» رو بزن."
+UNKNOWN = "از دکمه‌های منوی پایین استفاده کن."
+NO_PLANS = "فعلاً پلنی برای فروش نیست. کمی بعد دوباره سر بزن."
+CHOOSE_PLAN = "🛒 یکی از پلن‌ها رو انتخاب کن:"
+CHOOSE_RENEW_PLAN = "🔄 با کدوم پلن تمدید کنیم؟\nحجم اشتراک دوباره پر می‌شه و روزهای پلن به تاریخ انقضا اضافه می‌شه."
+PLAN_GONE = "این پلن دیگه موجود نیست."
+ASK_CODE = "🏷 کد تخفیفت رو بفرست:"
+RECEIPT_RECEIVED = (
+    "✅ رسیدت رسید.\n"
+    "بعد از بررسی، اشتراکت همین‌جا برات فرستاده می‌شه. معمولاً زیاد طول نمی‌کشه."
+)
+RECEIPT_ALREADY = "رسید این سفارش قبلاً فرستاده شده و منتظر بررسیه."
+NO_ORDER_FOR_RECEIPT = "برای خرید، اول از «🛒 خرید اشتراک» یه پلن انتخاب کن و «💳 پرداخت» رو بزن، بعد رسید رو بفرست."
+ORDER_CANCELLED = "سفارش لغو شد."
+ORDER_NOT_EDITABLE = "این سفارش دیگه قابل تغییر نیست."
+NO_SERVICES = "هنوز اشتراکی نداری. از «🛒 خرید اشتراک» شروع کن."
+TRIAL_DISABLED = "فعلاً اکانت تست نداریم."
+TEMP_ERROR = "⚠️ یه مشکل موقت پیش اومد. چند دقیقه دیگه دوباره امتحان کن، و اگه درست نشد به پشتیبانی پیام بده."
+NOT_YOURS = "این مورد مال تو نیست."
+INVALID = "درخواست نامعتبر."
+QR_CAPTION = "📷 QR کد اشتراک. توی برنامه می‌تونی به‌جای کپی کردن لینک، این رو اسکن کنی."
+DELIVERY_FAILED_USER = "⚠️ ساخت اشتراکت با مشکل روبه‌رو شد. به مدیر خبر دادیم و به‌زودی درست می‌شه."
+
+GUIDE = (
+    "📚 <b>آموزش اتصال</b>\n\n"
+    "<b>۱. برنامه رو نصب کن:</b>\n"
+    "• اندروید: <b>v2rayNG</b>\n"
+    "• آیفون: <b>Happ</b> یا <b>V2Box</b>\n"
+    "• ویندوز: <b>v2rayN</b>\n\n"
+    "<b>۲.</b> لینک اشتراکت رو از «📦 اشتراک‌های من» کپی کن.\n\n"
+    "<b>۳.</b> توی برنامه، لینک رو از کلیپ‌بورد اضافه کن (یا QR کد رو اسکن کن) و بعد «به‌روزرسانی اشتراک» رو بزن.\n\n"
+    "<b>۴.</b> یکی از کانفیگ‌ها رو انتخاب کن و وصل شو.\n"
+    "⚠️ خط اول لیست فقط اطلاعات حجم و تاریخه و باهاش وصل نمی‌شه.\n\n"
+    "<b>اگه وصل نشدی:</b> اول اشتراک رو توی برنامه آپدیت کن، بعد یه کانفیگ دیگه از لیست رو امتحان کن. "
+    "اگه باز هم وصل نشد، به پشتیبانی پیام بده."
+)
+
+ADMIN_HELP = (
+    "⚙️ <b>پنل مدیریت</b>\n\n"
+    "/stats  آمار فروش و کاربرها\n"
+    "/pending  رسیدهای در انتظار تأیید\n\n"
+    "/plans  لیست پلن‌ها\n"
+    "/addplan  عنوان | حجم (گیگ) | مدت (روز) | قیمت (تومان)\n"
+    "مثال: <code>/addplan یک‌ماهه ۵۰ گیگ | 50 | 30 | 150000</code>\n"
+    "/delplan  شماره‌ی پلن\n\n"
+    "/codes  کدهای تخفیف\n"
+    "/addcode  کد درصد [تعداد استفاده] [مهلت به روز]\n"
+    "مثال: <code>/addcode YALDA 20 100 7</code>\n"
+    "/delcode  کد\n\n"
+    "/user  آیدی عددی یا @یوزرنیم\n"
+    "/broadcast  پیام همگانی\n"
+    "/inbounds  ورودی‌های پنل (برای INBOUND_IDS)\n"
+    "/cancel  لغو کار نیمه‌کاره"
+)
+BROADCAST_ASK = "📢 پیامی که می‌خوای برای همه فرستاده بشه رو بفرست (متن، عکس یا هر چیز دیگه).\nبرای لغو /cancel رو بزن."
+BROADCAST_CANCELLED = "پیام همگانی لغو شد."
+CANCELLED = "لغو شد."
+ALREADY_HANDLED = "این سفارش قبلاً بررسی شده."
+BACKUP_CAPTION = "🗄 بکاپ دیتابیس ربات فروش (کاربرها، سفارش‌ها، کدهای تخفیف). این فایل رو جایی منتشر نکن."
+
+
+def welcome(brand: str) -> str:
+    return f"سلام! به ربات فروش <b>{html.escape(brand)}</b> خوش اومدی 👋\nاز منوی پایین یکی رو انتخاب کن."
+
+
+def plan_button(plan: sqlite3.Row) -> str:
+    return f"{plan['title']} | {toman(plan['price'])} تومان"
+
+
+def plan_title(plan: sqlite3.Row | None, service: sqlite3.Row) -> str:
+    if service["is_trial"]:
+        return "اکانت تست"
+    return plan["title"] if plan is not None else "اشتراک"
+
+
+def order_summary(order: sqlite3.Row, plan: sqlite3.Row) -> str:
+    kind = "🔄 تمدید اشتراک" if order["kind"] == "renew" else "🧾 خرید اشتراک"
+    lines = [
+        f"{kind} | سفارش #{fa(order['id'])}",
+        "",
+        f"📦 پلن: <b>{html.escape(plan['title'])}</b>",
+        f"📊 حجم: {fmt_gb(float(plan['gb']))}",
+        f"⏳ مدت: {fa(plan['days'])} روز" + ("" if order["kind"] == "renew" else "، از اولین باری که وصل بشی"),
+        f"💰 قیمت: {toman(order['price'])} تومان",
+    ]
+    if order["discount_code"]:
+        lines.append(f"🏷 با کد تخفیف: <b>{toman(order['final_price'])} تومان</b>")
+    return "\n".join(lines)
+
+
+def code_applied(percent: int, final_price: int) -> str:
+    return f"✅ کد تخفیف اعمال شد: {fa(percent)}٪ تخفیف\n💰 مبلغ نهایی: <b>{toman(final_price)} تومان</b>"
+
+
+def payment_info(final_price: int, card: str, holder: str) -> str:
+    owner = f"\nبه نام: <b>{html.escape(holder)}</b>" if holder else ""
+    return (
+        f"💳 مبلغ <b>{toman(final_price)} تومان</b> رو به این کارت واریز کن:\n\n"
+        f"<code>{html.escape(card)}</code>{owner}\n\n"
+        "(برای کپی شماره کارت، روش بزن)\n\n"
+        "بعد از واریز، <b>عکس رسید</b> رو همین‌جا بفرست."
+    )
+
+
+def rejected(support: str) -> str:
+    contact = f" به پشتیبانی پیام بده: {html.escape(support)}" if support else " به پشتیبانی پیام بده."
+    return "❌ پرداختت تأیید نشد.\nاگه فکر می‌کنی اشتباهی پیش اومده،" + contact
+
+
+def service_ready(plan: sqlite3.Row | None, link: str, renewed: bool, trial_gb: float = 0, trial_days: int = 0) -> str:
+    if plan is None:
+        head = "🎁 اکانت تستت آماده‌ست!"
+        details = f"📊 حجم: {fmt_gb(trial_gb)}\n⏳ مدت: {fa(trial_days)} روز"
+    elif renewed:
+        head = "✅ اشتراکت تمدید شد!"
+        details = f"📦 پلن: <b>{html.escape(plan['title'])}</b>\n📊 حجم جدید: {fmt_gb(float(plan['gb']))}\n⏳ {fa(plan['days'])} روز به اشتراکت اضافه شد."
+    else:
+        head = "✅ اشتراکت آماده‌ست!"
+        details = (
+            f"📦 پلن: <b>{html.escape(plan['title'])}</b>\n📊 حجم: {fmt_gb(float(plan['gb']))}\n"
+            f"⏳ مدت: {fa(plan['days'])} روز، از اولین باری که وصل بشی"
+        )
+    return (
+        f"{head}\n\n{details}\n\n"
+        f"🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(link)}</code>\n\n"
+        "برای راهنمای وصل شدن، دکمه‌ی «📚 آموزش اتصال» رو بزن."
+    )
+
+
+def service_info(title: str, st: ServiceStatus) -> str:
+    if st.total > 0:
+        traffic = f"📊 حجم باقی‌مونده: <b>{fmt_bytes(st.remaining or 0)}</b> از {fmt_bytes(st.total)}"
+    else:
+        traffic = f"📊 حجم: نامحدود (مصرف‌شده: {fmt_bytes(st.used)})"
+    if st.expiry > 0:
+        expiry = f"📅 انقضا: {jalali_date(st.expiry)} ({fa(st.days_left)} روز مونده)"
+    elif st.expiry < 0:
+        expiry = f"⏳ از اولین اتصال شروع می‌شه و {fa(st.delayed_days)} روز اعتبار داره"
+    else:
+        expiry = "📅 بدون محدودیت زمانی"
+    state = "✅ فعال" if st.active else "⛔️ تموم شده"
+    return f"🔹 <b>{html.escape(title)}</b>\n{traffic}\n{expiry}\nوضعیت: {state}"
+
+
+def service_unavailable(title: str) -> str:
+    return f"🔹 <b>{html.escape(title)}</b>\n⚠️ الان نمی‌شه اطلاعات این اشتراک رو گرفت. کمی بعد دوباره امتحان کن."
+
+
+def referral_text(link: str, joined: int, bought: int, percent: int, codes: list[sqlite3.Row]) -> str:
+    parts = ["👥 <b>دوستات رو دعوت کن!</b>", ""]
+    if percent > 0:
+        parts.append(
+            f"به ازای هر دوستی که با لینک تو بیاد و اولین خریدش رو انجام بده، یه کد تخفیف {fa(percent)}٪ هدیه می‌گیری."
+        )
+        parts.append("")
+    parts += [
+        "🔗 لینک دعوت تو:",
+        html.escape(link),
+        "",
+        f"تا الان {fa(joined)} نفر با لینکت اومدن و {fa(bought)} نفرشون خرید کردن.",
+    ]
+    if codes:
+        parts += ["", "🎁 کدهای تخفیف تو:"] + [f"<code>{html.escape(c['code'])}</code> ({fa(c['percent'])}٪)" for c in codes]
+    return "\n".join(parts)
+
+
+def referral_reward(code: str, percent: int) -> str:
+    return (
+        "🎉 یکی از دوستات که دعوتش کرده بودی خرید کرد!\n\n"
+        f"🎁 کد تخفیف {fa(percent)}٪ تو: <code>{html.escape(code)}</code>\n"
+        "این کد فقط برای خودته، یک بار قابل استفاده‌ست و تا ۶۰ روز اعتبار داره."
+    )
+
+
+def support_text(support: str) -> str:
+    if not support:
+        return "💬 پشتیبانی هنوز تنظیم نشده."
+    return f"💬 برای پشتیبانی به {html.escape(support)} پیام بده."
+
+
+def reminder(reason: str, st: ServiceStatus) -> str:
+    if reason == "days":
+        return f"⏰ اشتراکت {fa(st.days_left)} روز دیگه تموم می‌شه. برای این‌که قطع نشی، همین الان تمدیدش کن."
+    if reason == "traffic":
+        return f"📊 از حجم اشتراکت فقط {fmt_bytes(st.remaining or 0)} مونده. برای این‌که قطع نشی، تمدیدش کن."
+    return "⛔️ اشتراکت تموم شده. با تمدید، دوباره وصل می‌شی."
+
+
+# ---- admin ------------------------------------------------------------------
+def receipt_caption(order: sqlite3.Row, plan: sqlite3.Row | None, user: sqlite3.Row | None) -> str:
+    kind = "تمدید" if order["kind"] == "renew" else "خرید جدید"
+    name = html.escape((user["first_name"] or "") if user else "")
+    username = f" @{html.escape(user['username'])}" if user and user["username"] else ""
+    code = f" (کد: {html.escape(order['discount_code'])})" if order["discount_code"] else ""
+    plan_name = html.escape(plan["title"]) if plan else "؟"
+    return (
+        f"🧾 سفارش #{order['id']} | {kind}\n"
+        f"👤 {name}{username} | <code>{order['tg_id']}</code>\n"
+        f"📦 {plan_name}\n"
+        f"💰 مبلغ: <b>{toman(order['final_price'])} تومان</b>{code}"
+    )
+
+
+def approved_by(name: str) -> str:
+    return f"\n\n✅ تأیید شد ({html.escape(name)})"
+
+
+def rejected_by(name: str) -> str:
+    return f"\n\n❌ رد شد ({html.escape(name)})"
+
+
+def fulfil_error(error: str) -> str:
+    return (
+        f"⚠️ ساخت اشتراک ناموفق بود:\n<code>{html.escape(error)}</code>\n\n"
+        "سفارش هنوز در انتظاره. بعد از رفع مشکل، با /pending دوباره تأییدش کن."
+    )
+
+
+def stats_text(s: dict[str, int]) -> str:
+    return (
+        "📊 <b>آمار</b>\n\n"
+        f"👥 کاربرها: {fa(s['users'])}\n"
+        f"📦 اشتراک‌های فعال (بدون تست): {fa(s['services'])}\n"
+        f"🎁 اکانت‌های تست داده‌شده: {fa(s['trials'])}\n"
+        f"🧾 رسیدهای در انتظار: {fa(s['pending'])}\n\n"
+        f"💰 فروش امروز: {toman(s['sales_today'])} تومان\n"
+        f"💰 فروش ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} سفارش)"
+    )
+
+
+def plans_text(plans: list[sqlite3.Row]) -> str:
+    if not plans:
+        return "هنوز پلنی نساختی. با /addplan یکی بساز."
+    lines = ["📦 <b>پلن‌ها</b>", ""]
+    for p in plans:
+        status = "" if p["active"] else " (غیرفعال)"
+        lines.append(
+            f"#{p['id']}: {html.escape(p['title'])} | {fmt_gb(float(p['gb']))} | {fa(p['days'])} روز | {toman(p['price'])} تومان{status}"
+        )
+    return "\n".join(lines)
+
+
+def codes_text(codes: list[sqlite3.Row]) -> str:
+    if not codes:
+        return "کد تخفیف فعالی نداری. با /addcode یکی بساز."
+    lines = ["🏷 <b>کدهای تخفیف</b>", ""]
+    for c in codes:
+        uses = f"{fa(c['used'])}/{fa(c['max_uses'])}" if c["max_uses"] else f"{fa(c['used'])}/∞"
+        expiry = f" | تا {jalali_date(c['expires_at'] * 1000)}" if c["expires_at"] else ""
+        lines.append(f"<code>{html.escape(c['code'])}</code> | {fa(c['percent'])}٪ | استفاده: {uses}{expiry}")
+    return "\n".join(lines)

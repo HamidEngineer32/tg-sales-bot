@@ -1,0 +1,98 @@
+"""Settings, read from environment variables (systemd loads them from the .env file)."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+
+class ConfigError(Exception):
+    pass
+
+
+def _bool(value: str) -> bool:
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _ints(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in value.replace(" ", "").split(",") if part)
+
+
+@dataclass(frozen=True)
+class Config:
+    bot_token: str
+    admin_ids: frozenset[int]
+    panel_url: str
+    panel_token: str
+    panel_verify_tls: bool
+    inbound_ids: tuple[int, ...]
+    sub_url_prefix: str
+    brand: str
+    card_number: str
+    card_holder: str
+    support: str
+    channel: str
+    channel_link: str
+    trial_enabled: bool
+    trial_gb: float
+    trial_days: int
+    referral_percent: int
+    client_prefix: str
+    db_path: str
+    reminder_hours: int
+    backup_hours: int
+
+    def is_admin(self, tg_id: int) -> bool:
+        return tg_id in self.admin_ids
+
+
+def load_config(env: Mapping[str, str] | None = None) -> Config:
+    env = os.environ if env is None else env
+
+    def get(name: str, default: str | None = None) -> str:
+        value = env.get(name, default)
+        if value is None or value.strip() == "":
+            if default is None:
+                raise ConfigError(f"{name} is not set in .env")
+            return default
+        return value.strip()
+
+    panel_url = get("PANEL_URL")
+    if not panel_url.endswith("/"):
+        panel_url += "/"
+    sub_prefix = get("SUB_URL_PREFIX")
+    if not sub_prefix.endswith("/"):
+        sub_prefix += "/"
+
+    channel = get("CHANNEL", "")
+    channel_link = get("CHANNEL_LINK", "")
+    if channel.startswith("@") and not channel_link:
+        channel_link = f"https://t.me/{channel[1:]}"
+
+    try:
+        return Config(
+            bot_token=get("BOT_TOKEN"),
+            admin_ids=frozenset(_ints(get("ADMIN_IDS"))),
+            panel_url=panel_url,
+            panel_token=get("PANEL_TOKEN"),
+            panel_verify_tls=_bool(get("PANEL_VERIFY_TLS", "false")),
+            inbound_ids=_ints(get("INBOUND_IDS", "")),
+            sub_url_prefix=sub_prefix,
+            brand=get("BRAND", "VPN"),
+            card_number=get("CARD_NUMBER"),
+            card_holder=get("CARD_HOLDER", ""),
+            support=get("SUPPORT", ""),
+            channel=channel,
+            channel_link=channel_link,
+            trial_enabled=_bool(get("TRIAL_ENABLED", "true")),
+            trial_gb=float(get("TRIAL_GB", "1")),
+            trial_days=int(get("TRIAL_DAYS", "1")),
+            referral_percent=int(get("REFERRAL_PERCENT", "10")),
+            client_prefix=get("CLIENT_PREFIX", "tg"),
+            db_path=get("DB_PATH", "data/bot.db"),
+            reminder_hours=int(get("REMINDER_HOURS", "6")),
+            backup_hours=int(get("BACKUP_HOURS", "24")),
+        )
+    except ValueError as exc:
+        raise ConfigError(f"invalid number in .env: {exc}") from exc

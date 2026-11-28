@@ -1,0 +1,337 @@
+"""SQLite storage for users, plans, orders, services, discount codes and referrals."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    tg_id        INTEGER PRIMARY KEY,
+    username     TEXT,
+    first_name   TEXT,
+    referrer_id  INTEGER,
+    joined_at    INTEGER NOT NULL,
+    trial_used   INTEGER NOT NULL DEFAULT 0,
+    blocked      INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS plans (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    title   TEXT NOT NULL,
+    gb      REAL NOT NULL,
+    days    INTEGER NOT NULL,
+    price   INTEGER NOT NULL,
+    active  INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id           INTEGER NOT NULL,
+    plan_id         INTEGER NOT NULL,
+    kind            TEXT NOT NULL,              -- 'new' or 'renew'
+    service_id      INTEGER,
+    price           INTEGER NOT NULL,
+    final_price     INTEGER NOT NULL,
+    discount_code   TEXT,
+    status          TEXT NOT NULL,              -- draft, awaiting_receipt, pending, processing, approved, rejected, cancelled
+    receipt_file_id TEXT,
+    receipt_kind    TEXT,                       -- 'photo' or 'document'
+    created_at      INTEGER NOT NULL,
+    decided_at      INTEGER,
+    decided_by      INTEGER
+);
+CREATE TABLE IF NOT EXISTS services (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id        INTEGER NOT NULL,
+    email        TEXT NOT NULL UNIQUE,
+    sub_id       TEXT NOT NULL,
+    plan_id      INTEGER,
+    is_trial     INTEGER NOT NULL DEFAULT 0,
+    active       INTEGER NOT NULL DEFAULT 1,
+    created_at   INTEGER NOT NULL,
+    reminded_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS discount_codes (
+    code        TEXT PRIMARY KEY,
+    percent     INTEGER NOT NULL,
+    max_uses    INTEGER NOT NULL DEFAULT 0,     -- 0 = unlimited
+    used        INTEGER NOT NULL DEFAULT 0,
+    expires_at  INTEGER,                        -- unix seconds, NULL = never
+    owner_id    INTEGER,                        -- set for referral rewards: only the owner can use it
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS discount_uses (
+    code      TEXT NOT NULL,
+    tg_id     INTEGER NOT NULL,
+    order_id  INTEGER NOT NULL,
+    used_at   INTEGER NOT NULL,
+    PRIMARY KEY (code, tg_id)
+);
+CREATE TABLE IF NOT EXISTS referrals (
+    referred_id  INTEGER PRIMARY KEY,
+    referrer_id  INTEGER NOT NULL,
+    rewarded     INTEGER NOT NULL DEFAULT 0,
+    created_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_services_tg ON services(tg_id);
+"""
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+class DB:
+    def __init__(self, path: str):
+        if path != ":memory:":
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self.conn.executescript(SCHEMA)
+
+    def dump_bytes(self) -> bytes:
+        """A consistent copy of the whole database as an SQLite file image (for backups)."""
+        copy = sqlite3.connect(":memory:")
+        try:
+            self.conn.backup(copy)
+            return copy.serialize()
+        finally:
+            copy.close()
+
+    def _one(self, sql: str, args: tuple = ()) -> sqlite3.Row | None:
+        return self.conn.execute(sql, args).fetchone()
+
+    def _all(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+        return self.conn.execute(sql, args).fetchall()
+
+    def _run(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
+        return self.conn.execute(sql, args)
+
+    # ---- users -------------------------------------------------------------
+    def upsert_user(self, tg_id: int, username: str | None, first_name: str | None) -> bool:
+        """Insert or refresh a user. Returns True when the user is new."""
+        cur = self._run(
+            "INSERT OR IGNORE INTO users (tg_id, username, first_name, joined_at) VALUES (?, ?, ?, ?)",
+            (tg_id, username, first_name, _now()),
+        )
+        if cur.rowcount == 0:
+            self._run(
+                "UPDATE users SET username = ?, first_name = ?, blocked = 0 WHERE tg_id = ?",
+                (username, first_name, tg_id),
+            )
+            return False
+        return True
+
+    def get_user(self, tg_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM users WHERE tg_id = ?", (tg_id,))
+
+    def find_user(self, query: str) -> sqlite3.Row | None:
+        query = query.lstrip("@")
+        if query.isdigit():
+            return self.get_user(int(query))
+        return self._one("SELECT * FROM users WHERE lower(username) = lower(?)", (query,))
+
+    def all_user_ids(self) -> list[int]:
+        return [row["tg_id"] for row in self._all("SELECT tg_id FROM users WHERE blocked = 0")]
+
+    def mark_blocked(self, tg_id: int) -> None:
+        self._run("UPDATE users SET blocked = 1 WHERE tg_id = ?", (tg_id,))
+
+    def take_trial(self, tg_id: int) -> bool:
+        """Atomically claim the user's one free trial. False if already used."""
+        return self._run("UPDATE users SET trial_used = 1 WHERE tg_id = ? AND trial_used = 0", (tg_id,)).rowcount == 1
+
+    def release_trial(self, tg_id: int) -> None:
+        self._run("UPDATE users SET trial_used = 0 WHERE tg_id = ?", (tg_id,))
+
+    # ---- plans -------------------------------------------------------------
+    def add_plan(self, title: str, gb: float, days: int, price: int) -> int:
+        return self._run(
+            "INSERT INTO plans (title, gb, days, price) VALUES (?, ?, ?, ?)", (title, gb, days, price)
+        ).lastrowid
+
+    def list_plans(self, active_only: bool = True) -> list[sqlite3.Row]:
+        where = "WHERE active = 1" if active_only else ""
+        return self._all(f"SELECT * FROM plans {where} ORDER BY price, id")
+
+    def get_plan(self, plan_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM plans WHERE id = ?", (plan_id,))
+
+    def deactivate_plan(self, plan_id: int) -> bool:
+        return self._run("UPDATE plans SET active = 0 WHERE id = ?", (plan_id,)).rowcount == 1
+
+    # ---- orders ------------------------------------------------------------
+    def create_order(self, tg_id: int, plan_id: int, kind: str, price: int, service_id: int | None = None) -> int:
+        return self._run(
+            "INSERT INTO orders (tg_id, plan_id, kind, service_id, price, final_price, status, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, 'draft', ?)",
+            (tg_id, plan_id, kind, service_id, price, price, _now()),
+        ).lastrowid
+
+    def get_order(self, order_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM orders WHERE id = ?", (order_id,))
+
+    def set_order_discount(self, order_id: int, code: str | None, final_price: int) -> None:
+        self._run("UPDATE orders SET discount_code = ?, final_price = ? WHERE id = ?", (code, final_price, order_id))
+
+    def move_order(self, order_id: int, to_status: str, from_statuses: tuple[str, ...]) -> bool:
+        """Change status only if the order is in one of from_statuses. Returns True on success."""
+        marks = ",".join("?" * len(from_statuses))
+        cur = self._run(
+            f"UPDATE orders SET status = ? WHERE id = ? AND status IN ({marks})",
+            (to_status, order_id, *from_statuses),
+        )
+        return cur.rowcount == 1
+
+    def set_receipt(self, order_id: int, file_id: str, kind: str) -> bool:
+        cur = self._run(
+            "UPDATE orders SET receipt_file_id = ?, receipt_kind = ?, status = 'pending'"
+            " WHERE id = ? AND status = 'awaiting_receipt'",
+            (file_id, kind, order_id),
+        )
+        return cur.rowcount == 1
+
+    def finish_order(self, order_id: int, status: str, admin_id: int | None, service_id: int | None = None) -> None:
+        self._run(
+            "UPDATE orders SET status = ?, decided_at = ?, decided_by = ?, service_id = COALESCE(?, service_id)"
+            " WHERE id = ?",
+            (status, _now(), admin_id, service_id, order_id),
+        )
+
+    def latest_awaiting_receipt(self, tg_id: int) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM orders WHERE tg_id = ? AND status = 'awaiting_receipt' ORDER BY id DESC LIMIT 1", (tg_id,)
+        )
+
+    def pending_orders(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM orders WHERE status = 'pending' ORDER BY id")
+
+    def user_orders(self, tg_id: int, limit: int = 10) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM orders WHERE tg_id = ? ORDER BY id DESC LIMIT ?", (tg_id, limit))
+
+    def paid_orders_count(self, tg_id: int) -> int:
+        row = self._one(
+            "SELECT COUNT(*) AS n FROM orders WHERE tg_id = ? AND status = 'approved' AND final_price > 0", (tg_id,)
+        )
+        return row["n"]
+
+    # ---- services ----------------------------------------------------------
+    def add_service(self, tg_id: int, email: str, sub_id: str, plan_id: int | None, is_trial: bool) -> int:
+        return self._run(
+            "INSERT INTO services (tg_id, email, sub_id, plan_id, is_trial, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (tg_id, email, sub_id, plan_id, int(is_trial), _now()),
+        ).lastrowid
+
+    def get_service(self, service_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM services WHERE id = ?", (service_id,))
+
+    def user_services(self, tg_id: int) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM services WHERE tg_id = ? AND active = 1 ORDER BY id", (tg_id,))
+
+    def active_services(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM services WHERE active = 1 ORDER BY id")
+
+    def deactivate_service(self, service_id: int) -> None:
+        self._run("UPDATE services SET active = 0 WHERE id = ?", (service_id,))
+
+    def set_service_plan(self, service_id: int, plan_id: int) -> None:
+        self._run("UPDATE services SET plan_id = ?, reminded_at = 0 WHERE id = ?", (plan_id, service_id))
+
+    def set_reminded(self, service_id: int) -> None:
+        self._run("UPDATE services SET reminded_at = ? WHERE id = ?", (_now(), service_id))
+
+    # ---- discount codes ----------------------------------------------------
+    def add_code(
+        self,
+        code: str,
+        percent: int,
+        max_uses: int = 0,
+        expires_at: int | None = None,
+        owner_id: int | None = None,
+    ) -> bool:
+        cur = self._run(
+            "INSERT OR IGNORE INTO discount_codes (code, percent, max_uses, expires_at, owner_id, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (code.upper(), percent, max_uses, expires_at, owner_id, _now()),
+        )
+        return cur.rowcount == 1
+
+    def get_code(self, code: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM discount_codes WHERE code = ?", (code.upper(),))
+
+    def list_codes(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM discount_codes WHERE active = 1 AND owner_id IS NULL ORDER BY created_at DESC")
+
+    def disable_code(self, code: str) -> bool:
+        return self._run("UPDATE discount_codes SET active = 0 WHERE code = ?", (code.upper(),)).rowcount == 1
+
+    def code_used_by(self, code: str, tg_id: int) -> bool:
+        return self._one("SELECT 1 FROM discount_uses WHERE code = ? AND tg_id = ?", (code.upper(), tg_id)) is not None
+
+    def record_code_use(self, code: str, tg_id: int, order_id: int) -> None:
+        cur = self._run(
+            "INSERT OR IGNORE INTO discount_uses (code, tg_id, order_id, used_at) VALUES (?, ?, ?, ?)",
+            (code.upper(), tg_id, order_id, _now()),
+        )
+        if cur.rowcount == 1:
+            self._run("UPDATE discount_codes SET used = used + 1 WHERE code = ?", (code.upper(),))
+
+    def user_reward_codes(self, tg_id: int) -> list[sqlite3.Row]:
+        return self._all(
+            "SELECT * FROM discount_codes WHERE owner_id = ? AND active = 1 AND used < max_uses ORDER BY created_at",
+            (tg_id,),
+        )
+
+    # ---- referrals ---------------------------------------------------------
+    def add_referral(self, referrer_id: int, referred_id: int) -> bool:
+        if referrer_id == referred_id or self.get_user(referrer_id) is None:
+            return False
+        cur = self._run(
+            "INSERT OR IGNORE INTO referrals (referred_id, referrer_id, created_at) VALUES (?, ?, ?)",
+            (referred_id, referrer_id, _now()),
+        )
+        if cur.rowcount == 1:
+            self._run("UPDATE users SET referrer_id = ? WHERE tg_id = ?", (referrer_id, referred_id))
+            return True
+        return False
+
+    def claim_referral_reward(self, referred_id: int) -> int | None:
+        """Mark the referral of referred_id as rewarded; return the referrer id, or None if nothing to reward."""
+        row = self._one("SELECT referrer_id FROM referrals WHERE referred_id = ? AND rewarded = 0", (referred_id,))
+        if row is None:
+            return None
+        cur = self._run("UPDATE referrals SET rewarded = 1 WHERE referred_id = ? AND rewarded = 0", (referred_id,))
+        return row["referrer_id"] if cur.rowcount == 1 else None
+
+    def referral_stats(self, referrer_id: int) -> tuple[int, int]:
+        row = self._one(
+            "SELECT COUNT(*) AS joined, COALESCE(SUM(rewarded), 0) AS bought FROM referrals WHERE referrer_id = ?",
+            (referrer_id,),
+        )
+        return row["joined"], row["bought"]
+
+    # ---- stats -------------------------------------------------------------
+    def stats(self) -> dict[str, int]:
+        day_start = _now() - _now() % 86400
+        month_start = _now() - 30 * 86400
+        return {
+            "users": self._one("SELECT COUNT(*) AS n FROM users")["n"],
+            "services": self._one("SELECT COUNT(*) AS n FROM services WHERE active = 1 AND is_trial = 0")["n"],
+            "trials": self._one("SELECT COUNT(*) AS n FROM services WHERE is_trial = 1")["n"],
+            "pending": self._one("SELECT COUNT(*) AS n FROM orders WHERE status = 'pending'")["n"],
+            "sales_today": self._one(
+                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?",
+                (day_start,),
+            )["n"],
+            "sales_30d": self._one(
+                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?",
+                (month_start,),
+            )["n"],
+            "orders_30d": self._one(
+                "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?", (month_start,)
+            )["n"],
+        }

@@ -149,7 +149,7 @@ class Shop:
             "enable": True,
             "totalGB": int(gb * GB),
             "expiryTime": expiry,
-            "limitIp": 0,
+            "limitIp": self.cfg.ip_limit,
             "tgId": tg_id,
             "comment": comment or ("trial" if trial else f"order {label}"),
         }
@@ -163,6 +163,8 @@ class Shop:
         client["expiryTime"] = renewed_expiry(int(client.get("expiryTime") or 0), int(plan["days"]), now_ms())
         client["totalGB"] = int(float(plan["gb"]) * GB)
         client["enable"] = True
+        if self.cfg.ip_limit > 0 and not int(client.get("limitIp") or 0):
+            client["limitIp"] = self.cfg.ip_limit  # a limit set by hand in the panel is kept
         await self.panel.reset_traffic(email)
         await self.panel.update_client(email, client)
         self.db.set_service_plan(service["id"], plan["id"])
@@ -189,6 +191,25 @@ class Shop:
             self.db.finish_order(order_id, "cancelled", staff_id)
             raise
         self.db.finish_order(order_id, "approved", staff_id, service["id"])
+
+    async def apply_ip_limit(self) -> tuple[int, int, int]:
+        """Give every subscription without a device limit the configured one.
+
+        Returns (changed, already limited, failed). Limits set by hand in the panel are kept."""
+        changed = kept = failed = 0
+        for service in self.db.active_services():
+            try:
+                client = await self.panel.get_client(service["email"])
+                if int(client.get("limitIp") or 0) > 0:
+                    kept += 1
+                    continue
+                client["limitIp"] = self.cfg.ip_limit
+                await self.panel.update_client(service["email"], client)
+                changed += 1
+            except PanelError as exc:
+                log.warning("device limit for %s failed: %s", service["email"], exc)
+                failed += 1
+        return changed, kept, failed
 
     async def status(self, service: sqlite3.Row) -> ServiceStatus:
         return compute_status(await self.panel.traffic(service["email"]), now_ms())

@@ -361,6 +361,8 @@ class MiniApp:
             },
             "services": views,
             "plans": [plan_view(p) for p in self.db.list_plans()],
+            "devices": self.cfg.ip_limit,
+            "devices_text": fa(self.cfg.ip_limit),
             "referral": {
                 "link": f"https://t.me/{bot_name}?start=ref_{user_id}",
                 "joined": fa(joined),

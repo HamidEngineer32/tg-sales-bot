@@ -43,6 +43,8 @@ class Config:
     db_path: str
     reminder_hours: int
     backup_hours: int
+    # Devices (simultaneous IPs) per subscription, enforced by 3x-ui's IP limit with Fail2ban. 0 = no limit.
+    ip_limit: int = 0
     # Staff who check receipts and give subscriptions by hand, without the other admin powers
     reviewer_ids: frozenset[int] = frozenset()
     # Mini App (the customer page behind the bot's "Open" button). Off while webapp_port is 0.
@@ -94,6 +96,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("set both WEBAPP_CERT and WEBAPP_KEY, or neither")
 
     try:
+        if not 0 <= int(get("IP_LIMIT", "0")) <= 100:
+            raise ConfigError("IP_LIMIT must be between 0 (no limit) and 100")
         webapp_port = int(get("WEBAPP_PORT", "0"))
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
@@ -126,6 +130,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             reminder_hours=int(get("REMINDER_HOURS", "6")),
             backup_hours=int(get("BACKUP_HOURS", "24")),
             reviewer_ids=frozenset(_ints(get("REVIEWER_IDS", ""))),
+            ip_limit=int(get("IP_LIMIT", "0")),
             webapp_url=webapp_url,
             webapp_port=webapp_port,
             webapp_host=get("WEBAPP_HOST", "0.0.0.0"),

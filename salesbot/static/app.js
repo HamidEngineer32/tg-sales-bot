@@ -680,7 +680,13 @@
             "div",
             { class: "plan-main" },
             h("div", { class: "plan-title", text: plan.title }),
-            h("div", { class: "tags" }, h("span", { class: "tag", text: plan.gb }), h("span", { class: "tag alt", text: `${plan.days} روز` })),
+            h(
+              "div",
+              { class: "tags" },
+              h("span", { class: "tag", text: plan.gb }),
+              h("span", { class: "tag alt", text: `${plan.days} روز` }),
+              data.devices > 0 ? h("span", { class: "tag dev", text: `${data.devices_text} دستگاه` }) : null,
+            ),
             h("div", { class: "price" }, plan.free ? "رایگان" : plan.price, plan.free ? null : h("small", { text: "تومان" })),
           ),
           h("button", { class: "btn primary small", type: "button", onclick: () => order(plan.id, null) }, "خرید", icon("chev")),
@@ -759,6 +765,9 @@
         { class: "card" },
         h("div", { class: "card-title", text: "وصل نمی‌شی؟" }),
         h("p", { class: "muted", text: "اول اشتراک رو توی برنامه آپدیت کن و یه کانفیگ دیگه رو امتحان کن. اگه باز هم وصل نشدی، به پشتیبانی پیام بده." + (!data.support && data.support_text ? " " + data.support_text : "") }),
+        data.devices > 0
+          ? h("p", { class: "note", text: `هر اشتراک همزمان روی حداکثر ${data.devices_text} دستگاه کار می‌کنه. اگه روی دستگاه‌های بیشتری وصل بشه، اتصال یکی از دستگاه‌ها موقتاً قطع می‌شه.` })
+          : null,
         contact.length ? h("div", { class: contact.length > 1 ? "pair actions" : "stack actions" }, contact) : null,
       ),
     );

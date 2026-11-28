@@ -144,8 +144,8 @@ configure() {
 
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
-    local kept_lines=""  # keep the settings these questions don't cover: reviewers and the Mini App
-    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|WEBAPP_[A-Z]+)=' "$ENV_FILE" || true)
+    local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App
+    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|WEBAPP_[A-Z]+)=' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF

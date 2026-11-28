@@ -96,6 +96,7 @@ class SalesBot:
             "delcode": self.cmd_delcode,
             "broadcast": self.cmd_broadcast,
             "inbounds": self.cmd_inbounds,
+            "applylimit": self.cmd_applylimit,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -367,7 +368,9 @@ class SalesBot:
                 log.error("trial for %s failed: %s", user_id, exc)
                 reason = T.TEMP_ERROR
             else:
-                text = T.service_ready(None, self.shop.sub_link(service), False, self.cfg.trial_gb, self.cfg.trial_days)
+                text = T.service_ready(
+                    None, self.shop.sub_link(service), False, self.cfg.trial_gb, self.cfg.trial_days, self.cfg.ip_limit
+                )
                 try:
                     await self._send_link(bot, user_id, service, text)
                 except Forbidden:
@@ -391,7 +394,7 @@ class SalesBot:
         )
 
     async def guide(self, update: Update, context: Ctx) -> None:
-        await update.effective_message.reply_text(T.GUIDE, parse_mode=HTML)
+        await update.effective_message.reply_text(T.GUIDE + T.devices_rule(self.cfg.ip_limit), parse_mode=HTML)
 
     async def support(self, update: Update, context: Ctx) -> None:
         await update.effective_message.reply_text(T.support_text(self.cfg.support), parse_mode=HTML)
@@ -463,7 +466,10 @@ class SalesBot:
     async def _post_order(self, bot: Bot, chat_id: int, order: sqlite3.Row) -> None:
         plan = self.db.get_plan(order["plan_id"])
         await bot.send_message(
-            chat_id, T.order_summary(order, plan), parse_mode=HTML, reply_markup=self._order_buttons(order)
+            chat_id,
+            T.order_summary(order, plan, self.cfg.ip_limit),
+            parse_mode=HTML,
+            reply_markup=self._order_buttons(order),
         )
 
     async def _order_in_chat(self, bot: Bot, user_id: int, plan_id: int, service_id: int | None) -> None:
@@ -647,7 +653,7 @@ class SalesBot:
         order = self.db.get_order(order_id)
         plan = self.db.get_plan(order["plan_id"])
         link = self.shop.sub_link(result.service)
-        text = T.service_ready(plan, link, renewed=not result.created)
+        text = T.service_ready(plan, link, renewed=not result.created, devices=self.cfg.ip_limit)
         # The order is already approved at this point, so a failed message must not undo it:
         # the user can still get the link from "my subscriptions".
         try:
@@ -1012,7 +1018,8 @@ class SalesBot:
                 await query.message.reply_text(T.manual_error(str(exc)), parse_mode=HTML)
                 return
             link = self.shop.sub_link(service)
-            delivered = await self._send_to_customer(bot, service, T.manual_ready(title, gb, days, link))
+            text = T.manual_ready(title, gb, days, link, self.cfg.ip_limit)
+            delivered = await self._send_to_customer(bot, service, text)
             await self._edit(query, T.staff_done(link, delivered))
             await self._tell_admins(bot, T.audit_give(self._who(staff), T.person(customer), title, gb, days), staff.id)
             return
@@ -1057,9 +1064,21 @@ class SalesBot:
             await query.message.reply_text(T.manual_error(str(exc)), parse_mode=HTML)
             return
         link = self.shop.sub_link(service)
-        delivered = await self._send_to_customer(bot, service, T.service_ready(plan, link, renewed=True))
+        text = T.service_ready(plan, link, renewed=True, devices=self.cfg.ip_limit)
+        delivered = await self._send_to_customer(bot, service, text)
         await self._edit(query, T.staff_done(link, delivered))
         await self._tell_admins(bot, T.audit_renew(self._who(staff), who, plan), staff.id)
+
+    async def cmd_applylimit(self, update: Update, context: Ctx) -> None:
+        if self.cfg.ip_limit <= 0:
+            await update.effective_message.reply_text(T.LIMIT_NOT_SET, parse_mode=HTML)
+            return
+        await update.effective_message.reply_text(f"⏳ در حال اعمال محدودیت {fa(self.cfg.ip_limit)} دستگاه…")
+        context.application.create_task(self._run_apply_limit(context.bot, update.effective_chat.id))
+
+    async def _run_apply_limit(self, bot: Bot, chat_id: int) -> None:
+        changed, kept, failed = await self.shop.apply_ip_limit()
+        await bot.send_message(chat_id, T.limit_applied(self.cfg.ip_limit, changed, kept, failed))
 
     async def cmd_inbounds(self, update: Update, context: Ctx) -> None:
         try:

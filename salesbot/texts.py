@@ -77,6 +77,7 @@ ADMIN_HELP = (
     "مثال: <code>/give @ali</code> یا <code>/give 123456789 20 30</code>\n\n"
     "/broadcast  پیام همگانی\n"
     "/inbounds  ورودی‌های پنل (برای INBOUND_IDS)\n"
+    "/applylimit  اعمال محدودیت تعداد دستگاه (IP_LIMIT) روی اشتراک‌های قبلی\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -124,7 +125,20 @@ def plan_title(plan: sqlite3.Row | None, service: sqlite3.Row) -> str:
     return plan["title"] if plan is not None else "اشتراک"
 
 
-def order_summary(order: sqlite3.Row, plan: sqlite3.Row) -> str:
+def devices_line(devices: int) -> str:
+    return f"📱 تعداد دستگاه همزمان: {fa(devices)}" if devices > 0 else ""
+
+
+def devices_rule(devices: int) -> str:
+    if devices <= 0:
+        return ""
+    return (
+        f"\n\n📱 <b>تعداد دستگاه:</b> هر اشتراک همزمان روی حداکثر {fa(devices)} دستگاه کار می‌کنه. "
+        "اگه روی دستگاه‌های بیشتری وصل بشه، اتصال یکی از دستگاه‌ها موقتاً قطع می‌شه."
+    )
+
+
+def order_summary(order: sqlite3.Row, plan: sqlite3.Row, devices: int = 0) -> str:
     kind = "🔄 تمدید اشتراک" if order["kind"] == "renew" else "🧾 خرید اشتراک"
     lines = [
         f"{kind} | سفارش #{fa(order['id'])}",
@@ -134,6 +148,8 @@ def order_summary(order: sqlite3.Row, plan: sqlite3.Row) -> str:
         f"⏳ مدت: {fa(plan['days'])} روز" + ("" if order["kind"] == "renew" else "، از اولین باری که وصل بشی"),
         f"💰 قیمت: {toman(order['price'])} تومان",
     ]
+    if devices > 0:
+        lines.insert(-1, devices_line(devices))
     if order["discount_code"]:
         lines.append(f"🏷 با کد تخفیف: <b>{toman(order['final_price'])} تومان</b>")
     return "\n".join(lines)
@@ -158,7 +174,9 @@ def rejected(support: str) -> str:
     return "❌ پرداختت تأیید نشد.\nاگه فکر می‌کنی اشتباهی پیش اومده،" + contact
 
 
-def service_ready(plan: sqlite3.Row | None, link: str, renewed: bool, trial_gb: float = 0, trial_days: int = 0) -> str:
+def service_ready(
+    plan: sqlite3.Row | None, link: str, renewed: bool, trial_gb: float = 0, trial_days: int = 0, devices: int = 0
+) -> str:
     if plan is None:
         head = "🎁 اکانت تستت آماده‌ست!"
         details = f"📊 حجم: {fmt_gb(trial_gb)}\n⏳ مدت: {fa(trial_days)} روز"
@@ -171,6 +189,8 @@ def service_ready(plan: sqlite3.Row | None, link: str, renewed: bool, trial_gb: 
             f"📦 پلن: <b>{html.escape(plan['title'])}</b>\n📊 حجم: {fmt_gb(float(plan['gb']))}\n"
             f"⏳ مدت: {fa(plan['days'])} روز، از اولین باری که وصل بشی"
         )
+    if devices > 0:
+        details += "\n" + devices_line(devices)
     return (
         f"{head}\n\n{details}\n\n"
         f"🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(link)}</code>\n\n"
@@ -381,12 +401,14 @@ def renew_confirm(customer: str, title: str, plan: sqlite3.Row) -> str:
     )
 
 
-def manual_ready(title: str, gb: float, days: int, link: str) -> str:
+def manual_ready(title: str, gb: float, days: int, link: str, devices: int = 0) -> str:
+    extra = devices_line(devices) + "\n" if devices > 0 else ""
     return (
         "🎁 یه اشتراک جدید برات ساخته شد!\n\n"
         f"📦 {html.escape(title)}\n"
         f"📊 حجم: {fmt_gb(gb)}\n"
-        f"⏳ مدت: {fa(days)} روز، از اولین باری که وصل بشی\n\n"
+        f"⏳ مدت: {fa(days)} روز، از اولین باری که وصل بشی\n"
+        f"{extra}\n"
         f"🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(link)}</code>\n\n"
         "برای راهنمای وصل شدن، دکمه‌ی «📚 آموزش اتصال» رو بزن."
     )
@@ -420,3 +442,22 @@ def custom_title(gb: float) -> str:
 
 def manual_error(error: str) -> str:
     return f"⚠️ انجام نشد:\n<code>{html.escape(error)}</code>\n\nبعد از رفع مشکل دوباره امتحان کن."
+
+
+def limit_applied(devices: int, changed: int, kept: int, failed: int) -> str:
+    lines = [
+        f"📱 محدودیت {fa(devices)} دستگاه اعمال شد.",
+        "",
+        f"✅ اشتراک‌هایی که محدودیت گرفتن: {fa(changed)}",
+        f"↩️ اشتراک‌هایی که از قبل محدودیت داشتن و دست نخوردن: {fa(kept)}",
+    ]
+    if failed:
+        lines.append(f"⚠️ ناموفق (توی لاگ ربات رو ببین): {fa(failed)}")
+    return "\n".join(lines)
+
+
+LIMIT_NOT_SET = (
+    "محدودیت دستگاه تنظیم نشده.\n"
+    "اول توی فایل <code>.env</code> مقدار <code>IP_LIMIT</code> رو بذار (مثلاً <code>IP_LIMIT=2</code>)، "
+    "ربات رو ری‌استارت کن و بعد دوباره /applylimit رو بزن."
+)

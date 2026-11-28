@@ -35,7 +35,7 @@ A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-ca
 روی سرور اصلی، همونی که پنل روشه، با کاربر root این دو دستور رو بزن:
 
 ```bash
-git clone https://github.com/OWNER/REPO.git /opt/salesbot
+git clone https://github.com/HamidEngineer32/tg-sales-bot.git /opt/salesbot
 ```
 ```bash
 cd /opt/salesbot && bash install.sh

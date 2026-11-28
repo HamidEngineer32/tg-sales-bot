@@ -71,11 +71,38 @@ ADMIN_HELP = (
     "/addcode  کد درصد [تعداد استفاده] [مهلت به روز]\n"
     "مثال: <code>/addcode YALDA 20 100 7</code>\n"
     "/delcode  کد\n\n"
-    "/user  آیدی عددی یا @یوزرنیم\n"
+    "/user  آیدی عددی یا @یوزرنیم: اشتراک‌ها و سفارش‌های یه کاربر، با تمدید دستی\n"
+    "/give  آیدی: ساخت اشتراک دستی با یکی از پلن‌ها\n"
+    "/give  آیدی حجم روز: اشتراک دستی با حجم (گیگ) و مدت (روز) دلخواه\n"
+    "مثال: <code>/give @ali</code> یا <code>/give 123456789 20 30</code>\n\n"
     "/broadcast  پیام همگانی\n"
     "/inbounds  ورودی‌های پنل (برای INBOUND_IDS)\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
+REVIEWER_HELP = (
+    "⚙️ <b>بررسی رسیدها و اشتراک دستی</b>\n\n"
+    "رسید هر خرید با دکمه‌ی «تأیید» و «رد» برات میاد.\n\n"
+    "/pending  رسیدهای در انتظار تأیید\n"
+    "/user  آیدی عددی یا @یوزرنیم: اشتراک‌ها و سفارش‌های یه کاربر، با تمدید دستی\n"
+    "/give  آیدی: ساخت اشتراک دستی با یکی از پلن‌ها\n"
+    "/give  آیدی حجم روز: اشتراک دستی با حجم (گیگ) و مدت (روز) دلخواه\n"
+    "مثال: <code>/give @ali</code> یا <code>/give 123456789 20 30</code>\n\n"
+    "/cancel  لغو کار نیمه‌کاره"
+)
+GIVE_USAGE = (
+    "فرمت درست:\n"
+    "<code>/give آیدی</code>  یکی از پلن‌ها رو انتخاب می‌کنی\n"
+    "<code>/give آیدی حجم روز</code>  حجم به گیگ و مدت به روز\n\n"
+    "آیدی، آیدی عددی یا @یوزرنیم مشتریه. مشتری باید یه بار ربات رو استارت کرده باشه."
+)
+GIVE_NO_USER = (
+    "این کاربر پیدا نشد. مشتری باید یه بار ربات رو استارت کرده باشه، و آیدی عددی یا یوزرنیمش درست باشه.\n"
+    "برای کسی که از ربات استفاده نمی‌کنه، اشتراک رو به اسم خودت بساز و لینکش رو براش بفرست."
+)
+GIVE_BAD_SIZE = "حجم باید بیشتر از صفر و حداکثر ۱۰٬۰۰۰ گیگ باشه، و مدت بین ۱ تا ۳۶۵۰ روز."
+STAFF_DONE_ALREADY = "این کار قبلاً انجام شده."
+STAFF_CANCELLED = "لغو شد."
+WORKING = "⏳ در حال انجام…"
 BROADCAST_ASK = "📢 پیامی که می‌خوای برای همه فرستاده بشه رو بفرست (متن، عکس یا هر چیز دیگه).\nبرای لغو /cancel رو بزن."
 BROADCAST_CANCELLED = "پیام همگانی لغو شد."
 CANCELLED = "لغو شد."
@@ -248,7 +275,8 @@ def stats_text(s: dict[str, int]) -> str:
         f"🎁 اکانت‌های تست داده‌شده: {fa(s['trials'])}\n"
         f"🧾 رسیدهای در انتظار: {fa(s['pending'])}\n\n"
         f"💰 فروش امروز: {toman(s['sales_today'])} تومان\n"
-        f"💰 فروش ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} سفارش)"
+        f"💰 فروش ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} سفارش)\n"
+        f"🎁 اشتراک‌های دستی ۳۰ روز اخیر: {fa(s.get('manual_30d', 0))}"
     )
 
 
@@ -273,3 +301,122 @@ def codes_text(codes: list[sqlite3.Row]) -> str:
         expiry = f" | تا {jalali_date(c['expires_at'] * 1000)}" if c["expires_at"] else ""
         lines.append(f"<code>{html.escape(c['code'])}</code> | {fa(c['percent'])}٪ | استفاده: {uses}{expiry}")
     return "\n".join(lines)
+
+
+# ---- staff: users and subscriptions made by hand -----------------------------------
+ORDER_KINDS = {"new": "خرید", "renew": "تمدید", "manual": "دستی", "manual_renew": "تمدید دستی"}
+ORDER_STATES = {
+    "draft": "پیش‌نویس",
+    "awaiting_receipt": "منتظر رسید",
+    "pending": "در انتظار تأیید",
+    "processing": "در حال ساخت",
+    "approved": "تأیید شده",
+    "rejected": "رد شده",
+    "cancelled": "لغو شده",
+}
+
+
+def person(user: sqlite3.Row) -> str:
+    """'Ali (@ali)' or 'Ali (123)' for staff messages."""
+    name = user["first_name"] or str(user["tg_id"])
+    handle = f"@{user['username']}" if user["username"] else str(user["tg_id"])
+    return f"{name} ({handle})"
+
+
+def user_info(
+    user: sqlite3.Row,
+    services: list[tuple[int, str, ServiceStatus | None, str]],
+    orders: list[sqlite3.Row],
+    hidden: int = 0,
+) -> str:
+    username = f" @{html.escape(user['username'])}" if user["username"] else ""
+    lines = [
+        f"👤 {html.escape(user['first_name'] or '')}{username} | <code>{user['tg_id']}</code>",
+        f"🎁 اکانت تست: {'گرفته' if user['trial_used'] else 'نگرفته'}",
+        "",
+        "📦 <b>اشتراک‌ها:</b>",
+    ]
+    if not services:
+        lines.append("—")
+    for number, title, status, email in services:
+        block = service_info(title, status) if status is not None else service_unavailable(title)
+        lines += [f"{fa(number)}. {block}", f"<code>{html.escape(email)}</code>", ""]
+    if hidden:
+        lines += [f"(و {fa(hidden)} اشتراک قدیمی‌تر)", ""]
+    lines.append("🧾 <b>آخرین سفارش‌ها:</b>")
+    lines += [
+        f"• #{fa(o['id'])} | {ORDER_KINDS.get(o['kind'], o['kind'])} | {ORDER_STATES.get(o['status'], o['status'])}"
+        f" | {toman(o['final_price'])} تومان"
+        for o in orders
+    ] or ["—"]
+    return "\n".join(lines)
+
+
+def give_choose(customer: str) -> str:
+    return f"🎁 ساخت اشتراک دستی برای {html.escape(customer)}\nیه پلن انتخاب کن:"
+
+
+def give_confirm(customer: str, title: str, gb: float, days: int) -> str:
+    return (
+        "🎁 <b>ساخت اشتراک دستی</b>\n\n"
+        f"👤 برای: {html.escape(customer)}\n"
+        f"📦 {html.escape(title)}\n"
+        f"📊 حجم: {fmt_gb(gb)}\n"
+        f"⏳ مدت: {fa(days)} روز، از اولین باری که وصل بشه\n\n"
+        "بسازم؟"
+    )
+
+
+def renew_choose(customer: str, title: str) -> str:
+    return f"🔄 تمدید دستی «{html.escape(title)}» برای {html.escape(customer)}\nیه پلن انتخاب کن:"
+
+
+def renew_confirm(customer: str, title: str, plan: sqlite3.Row) -> str:
+    return (
+        "🔄 <b>تمدید دستی</b>\n\n"
+        f"👤 برای: {html.escape(customer)}\n"
+        f"📦 اشتراک: {html.escape(title)}\n"
+        f"➕ پلن: {html.escape(plan['title'])} ({fmt_gb(float(plan['gb']))}، {fa(plan['days'])} روز)\n\n"
+        "حجم اشتراک دوباره پر می‌شه و روزهای پلن بهش اضافه می‌شه. انجام بدم؟"
+    )
+
+
+def manual_ready(title: str, gb: float, days: int, link: str) -> str:
+    return (
+        "🎁 یه اشتراک جدید برات ساخته شد!\n\n"
+        f"📦 {html.escape(title)}\n"
+        f"📊 حجم: {fmt_gb(gb)}\n"
+        f"⏳ مدت: {fa(days)} روز، از اولین باری که وصل بشی\n\n"
+        f"🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(link)}</code>\n\n"
+        "برای راهنمای وصل شدن، دکمه‌ی «📚 آموزش اتصال» رو بزن."
+    )
+
+
+def staff_done(link: str, delivered: bool) -> str:
+    if delivered:
+        note = "📨 لینک برای مشتری هم فرستاده شد."
+    else:
+        note = "⚠️ ربات نتونست برای مشتری پیام بفرسته (شاید ربات رو بلاک کرده). لینک رو خودت براش بفرست."
+    return f"✅ انجام شد.\n\n🔗 <code>{html.escape(link)}</code>\n\n{note}"
+
+
+def audit_give(staff: str, customer: str, title: str, gb: float, days: int) -> str:
+    return (
+        f"🧾 {html.escape(staff)} یه اشتراک دستی ساخت:\n"
+        f"📦 {html.escape(title)} ({fmt_gb(gb)}، {fa(days)} روز)\n👤 برای {html.escape(customer)}"
+    )
+
+
+def audit_renew(staff: str, customer: str, plan: sqlite3.Row) -> str:
+    return (
+        f"🧾 {html.escape(staff)} یه اشتراک رو دستی تمدید کرد:\n"
+        f"📦 {html.escape(plan['title'])}\n👤 برای {html.escape(customer)}"
+    )
+
+
+def custom_title(gb: float) -> str:
+    return f"اشتراک {fmt_gb(gb)}"
+
+
+def manual_error(error: str) -> str:
+    return f"⚠️ انجام نشد:\n<code>{html.escape(error)}</code>\n\nبعد از رفع مشکل دوباره امتحان کن."

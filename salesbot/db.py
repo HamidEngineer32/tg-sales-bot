@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS orders (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tg_id           INTEGER NOT NULL,
     plan_id         INTEGER NOT NULL,
-    kind            TEXT NOT NULL,              -- 'new' or 'renew'
+    kind            TEXT NOT NULL,              -- 'new', 'renew', or by staff: 'manual', 'manual_renew'
     service_id      INTEGER,
     price           INTEGER NOT NULL,
     final_price     INTEGER NOT NULL,
@@ -73,6 +73,12 @@ CREATE TABLE IF NOT EXISTS referrals (
     referrer_id  INTEGER NOT NULL,
     rewarded     INTEGER NOT NULL DEFAULT 0,
     created_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS receipt_messages (
+    order_id    INTEGER NOT NULL,               -- the copies of a receipt sent to the staff
+    chat_id     INTEGER NOT NULL,
+    message_id  INTEGER NOT NULL,
+    PRIMARY KEY (order_id, chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_services_tg ON services(tg_id);
@@ -201,6 +207,15 @@ class DB:
             " WHERE id = ?",
             (status, _now(), admin_id, service_id, order_id),
         )
+
+    def add_receipt_message(self, order_id: int, chat_id: int, message_id: int) -> None:
+        self._run(
+            "INSERT OR IGNORE INTO receipt_messages (order_id, chat_id, message_id) VALUES (?, ?, ?)",
+            (order_id, chat_id, message_id),
+        )
+
+    def receipt_messages(self, order_id: int) -> list[sqlite3.Row]:
+        return self._all("SELECT chat_id, message_id FROM receipt_messages WHERE order_id = ?", (order_id,))
 
     def latest_awaiting_receipt(self, tg_id: int) -> sqlite3.Row | None:
         return self._one(
@@ -332,6 +347,13 @@ class DB:
                 (month_start,),
             )["n"],
             "orders_30d": self._one(
-                "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?", (month_start,)
+                "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
+                " AND kind NOT IN ('manual', 'manual_renew')",
+                (month_start,),
+            )["n"],
+            "manual_30d": self._one(
+                "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
+                " AND kind IN ('manual', 'manual_renew')",
+                (month_start,),
             )["n"],
         }

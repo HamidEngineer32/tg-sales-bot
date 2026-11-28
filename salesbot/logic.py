@@ -130,7 +130,14 @@ class Shop:
             raise ShopError("ربات هنوز کامل تنظیم نشده (INBOUND_IDS خالیه). لطفاً به پشتیبانی خبر بده.")
 
     async def create_service(
-        self, tg_id: int, gb: float, days: int, plan_id: int | None, label: str, trial: bool = False
+        self,
+        tg_id: int,
+        gb: float,
+        days: int,
+        plan_id: int | None,
+        label: str,
+        trial: bool = False,
+        comment: str | None = None,
     ) -> sqlite3.Row:
         self._require_inbounds()
         email = f"{self.cfg.client_prefix}{tg_id}_{label}"
@@ -144,7 +151,7 @@ class Shop:
             "expiryTime": expiry,
             "limitIp": 0,
             "tgId": tg_id,
-            "comment": "trial" if trial else f"order {label}",
+            "comment": comment or ("trial" if trial else f"order {label}"),
         }
         await self.panel.add_client(client, self.cfg.inbound_ids)
         service_id = self.db.add_service(tg_id, email, sub_id, plan_id, is_trial=trial)
@@ -159,6 +166,29 @@ class Shop:
         await self.panel.reset_traffic(email)
         await self.panel.update_client(email, client)
         self.db.set_service_plan(service["id"], plan["id"])
+
+    async def give(self, tg_id: int, gb: float, days: int, plan_id: int | None, staff_id: int) -> sqlite3.Row:
+        """A subscription made by hand (a cash payment, a gift), kept as a free order for the record."""
+        order_id = self.db.create_order(tg_id, plan_id or 0, "manual", 0)
+        try:
+            service = await self.create_service(
+                tg_id, gb, days, plan_id, label=str(order_id), comment=f"manual {order_id} by {staff_id}"
+            )
+        except Exception:
+            self.db.finish_order(order_id, "cancelled", staff_id)
+            raise
+        self.db.finish_order(order_id, "approved", staff_id, service["id"])
+        return service
+
+    async def renew_by_hand(self, service: sqlite3.Row, plan: sqlite3.Row, staff_id: int) -> None:
+        """Renew without payment in the bot, kept as a free order for the record."""
+        order_id = self.db.create_order(service["tg_id"], plan["id"], "manual_renew", 0, service["id"])
+        try:
+            await self.renew_service(service, plan)
+        except Exception:
+            self.db.finish_order(order_id, "cancelled", staff_id)
+            raise
+        self.db.finish_order(order_id, "approved", staff_id, service["id"])
 
     async def status(self, service: sqlite3.Row) -> ServiceStatus:
         return compute_status(await self.panel.traffic(service["email"]), now_ms())

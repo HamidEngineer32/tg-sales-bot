@@ -160,9 +160,9 @@ class Harness:
         }
         await self._feed({"message": message})
 
-    async def press(self, uid, data, caption=None):
+    async def press(self, uid, data, caption=None, message_id=None):
         message = {
-            "message_id": next(self._update_ids),
+            "message_id": message_id or next(self._update_ids),
             "date": int(time.time()),
             "chat": {"id": uid, "type": "private"},
             "from": {"id": BOT_ID, "is_bot": True, "first_name": "Bot"},

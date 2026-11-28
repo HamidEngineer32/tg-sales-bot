@@ -44,6 +44,9 @@ HTML = ParseMode.HTML
 Ctx = ContextTypes.DEFAULT_TYPE
 # /start payloads the Mini App uses to hand a purchase over to the chat
 DEEP_LINK = re.compile(r"(buy_\d+|renew_\d+(_\d+)?|trial)")
+# Buttons only staff (admins and reviewers) may press: subscriptions made or renewed by hand
+STAFF_ACTIONS = {"give", "givep", "giveok", "mren", "mrenp", "mrenok", "slink", "staffx"}
+CANCEL_BUTTON = ("❌ انصراف", "staffx")
 
 
 def inline(rows: list[list[tuple[str, str]]]) -> InlineKeyboardMarkup:
@@ -59,6 +62,7 @@ class SalesBot:
         self.application: Application | None = None
         self.miniapp = MiniApp(self) if cfg.webapp_port else None
         self._tasks: list[asyncio.Task] = []
+        self._done: set[tuple[int, int]] = set()  # confirmation messages already acted on
 
     # ---- setup -------------------------------------------------------------
     def build(self) -> Application:
@@ -74,17 +78,22 @@ class SalesBot:
         private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
         app.add_handler(CommandHandler("start", self.start, filters=private))
         app.add_handler(CommandHandler("cancel", self.cmd_cancel, filters=private))
-        admin_commands = {
+        staff_commands = {
             "admin": self.cmd_admin,
-            "stats": self.cmd_stats,
             "pending": self.cmd_pending,
+            "user": self.cmd_user,
+            "give": self.cmd_give,
+        }
+        for name, handler in staff_commands.items():
+            app.add_handler(CommandHandler(name, self._staff_only(handler), filters=private))
+        admin_commands = {
+            "stats": self.cmd_stats,
             "plans": self.cmd_plans,
             "addplan": self.cmd_addplan,
             "delplan": self.cmd_delplan,
             "codes": self.cmd_codes,
             "addcode": self.cmd_addcode,
             "delcode": self.cmd_delcode,
-            "user": self.cmd_user,
             "broadcast": self.cmd_broadcast,
             "inbounds": self.cmd_inbounds,
         }
@@ -142,12 +151,19 @@ class SalesBot:
 
         return wrapped
 
+    def _staff_only(self, handler):
+        async def wrapped(update: Update, context: Ctx) -> None:
+            if update.effective_user and self.cfg.is_staff(update.effective_user.id):
+                await handler(update, context)
+
+        return wrapped
+
     # ---- shared helpers ----------------------------------------------------
     def main_menu(self, tg_id: int) -> ReplyKeyboardMarkup:
         rows = [[T.BTN_BUY, T.BTN_MY]]
         rows.append([T.BTN_TRIAL, T.BTN_REF] if self.cfg.trial_enabled else [T.BTN_REF])
         rows.append([T.BTN_GUIDE, T.BTN_SUPPORT])
-        if self.cfg.is_admin(tg_id):
+        if self.cfg.is_staff(tg_id):
             rows.append([T.BTN_ADMIN])
         return ReplyKeyboardMarkup([[KeyboardButton(t) for t in row] for row in rows], resize_keyboard=True)
 
@@ -157,7 +173,7 @@ class SalesBot:
             self.db.upsert_user(user.id, user.username, user.first_name)
 
     async def _is_member(self, bot: Bot, tg_id: int) -> bool:
-        if not self.cfg.channel or self.cfg.is_admin(tg_id):
+        if not self.cfg.channel or self.cfg.is_staff(tg_id):
             return True
         try:
             member = await bot.get_chat_member(self.cfg.channel, tg_id)
@@ -260,7 +276,7 @@ class SalesBot:
             T.BTN_GUIDE: self.guide,
             T.BTN_SUPPORT: self.support,
         }
-        if self.cfg.is_admin(user_id):
+        if self.cfg.is_staff(user_id):
             routes[T.BTN_ADMIN] = self.cmd_admin
         handler = routes.get(text)
         state = context.user_data.get("state")
@@ -298,7 +314,7 @@ class SalesBot:
             return
         context.user_data.pop("state", None)
         await message.reply_text(T.RECEIPT_RECEIVED)
-        await self._notify_admins(context, order["id"])
+        await self._notify_staff(context.bot, order["id"])
 
     async def on_other(self, update: Update, context: Ctx) -> None:
         self._track(update)
@@ -403,8 +419,10 @@ class SalesBot:
                 await self._cb_pay(update, context, int(rest))
             elif action == "cancel":
                 await self._cb_cancel(update, context, int(rest))
-            elif action in ("ok", "no") and self.cfg.is_admin(user_id):
+            elif action in ("ok", "no") and self.cfg.is_staff(user_id):
                 await self._cb_decide(update, context, int(rest), approve=(action == "ok"))
+            elif action in STAFF_ACTIONS and self.cfg.is_staff(user_id):
+                await self._cb_staff(update, context, action, rest)
             elif action == "bc" and self.cfg.is_admin(user_id):
                 await self._cb_broadcast(update, context, rest)
             else:
@@ -555,7 +573,7 @@ class SalesBot:
             except (ShopError, PanelError) as exc:
                 log.error("free order %s failed: %s", order_id, exc)
                 await query.message.reply_text(T.DELIVERY_FAILED_USER)
-                await self._notify_admins(context, order_id, error=str(exc))
+                await self._notify_staff(context.bot, order_id, error=str(exc))
             return
         self.db.move_order(order_id, "awaiting_receipt", ("draft",))
         await query.answer()
@@ -647,26 +665,52 @@ class SalesBot:
             except TelegramError as exc:
                 log.info("could not notify referrer %s: %s", referrer, exc)
 
-    async def _notify_admins(self, context: Ctx, order_id: int, error: str | None = None) -> None:
+    def _receipt_caption(self, order_id: int) -> tuple[sqlite3.Row, str]:
         order = self.db.get_order(order_id)
-        caption = T.receipt_caption(order, self.db.get_plan(order["plan_id"]), self.db.get_user(order["tg_id"]))
+        return order, T.receipt_caption(order, self.db.get_plan(order["plan_id"]), self.db.get_user(order["tg_id"]))
+
+    async def _notify_staff(self, bot: Bot, order_id: int, error: str | None = None, only: int | None = None) -> None:
+        """Send a receipt with approve/reject buttons to all staff (or to one person, for /pending)."""
+        order, caption = self._receipt_caption(order_id)
         if error:
             caption += "\n\n" + T.fulfil_error(error)
         buttons = inline([[("✅ تأیید", f"ok:{order_id}"), ("❌ رد", f"no:{order_id}")]])
-        for admin in self.cfg.admin_ids:
+        targets = [only] if only is not None else sorted(self.cfg.admin_ids | self.cfg.reviewer_ids)
+        for chat_id in targets:
             try:
                 if order["receipt_kind"] == "photo":
-                    await context.bot.send_photo(
-                        admin, order["receipt_file_id"], caption=caption, parse_mode=HTML, reply_markup=buttons
+                    sent = await bot.send_photo(
+                        chat_id, order["receipt_file_id"], caption=caption, parse_mode=HTML, reply_markup=buttons
                     )
                 elif order["receipt_kind"] == "document":
-                    await context.bot.send_document(
-                        admin, order["receipt_file_id"], caption=caption, parse_mode=HTML, reply_markup=buttons
+                    sent = await bot.send_document(
+                        chat_id, order["receipt_file_id"], caption=caption, parse_mode=HTML, reply_markup=buttons
                     )
                 else:
-                    await context.bot.send_message(admin, caption, parse_mode=HTML, reply_markup=buttons)
+                    sent = await bot.send_message(chat_id, caption, parse_mode=HTML, reply_markup=buttons)
             except TelegramError as exc:
-                log.warning("could not notify admin %s (has the admin started the bot?): %s", admin, exc)
+                log.warning("could not send a receipt to %s (has this staff member started the bot?): %s", chat_id, exc)
+                continue
+            self.db.add_receipt_message(order_id, chat_id, sent.message_id)
+
+    async def _close_receipts(self, bot: Bot, order_id: int, suffix: str, pressed: Message | None) -> None:
+        """Mark the other staff copies of a receipt as handled, so nobody handles it twice."""
+        order, caption = self._receipt_caption(order_id)
+        skip = (pressed.chat_id, pressed.message_id) if pressed is not None else None
+        for row in self.db.receipt_messages(order_id):
+            if (row["chat_id"], row["message_id"]) == skip:
+                continue
+            try:  # editing without reply_markup also removes the buttons
+                if order["receipt_kind"] in ("photo", "document"):
+                    await bot.edit_message_caption(
+                        chat_id=row["chat_id"], message_id=row["message_id"], caption=caption + suffix, parse_mode=HTML
+                    )
+                else:
+                    await bot.edit_message_text(
+                        caption + suffix, chat_id=row["chat_id"], message_id=row["message_id"], parse_mode=HTML
+                    )
+            except TelegramError:
+                pass  # deleted, too old to edit, or already marked
 
     async def _mark_decided(self, message: Message | None, suffix: str) -> None:
         if message is None:
@@ -696,7 +740,9 @@ class SalesBot:
                 log.error("order %s failed: %s", order_id, exc)
                 await query.message.reply_text(T.fulfil_error(str(exc)), parse_mode=HTML)
                 return
-            await self._mark_decided(query.message, T.approved_by(admin.first_name or str(admin.id)))
+            suffix = T.approved_by(admin.first_name or str(admin.id))
+            await self._mark_decided(query.message, suffix)
+            await self._close_receipts(context.bot, order_id, suffix, query.message)
         else:
             if not self.db.move_order(order_id, "rejected", ("pending",)):
                 await query.answer(T.ALREADY_HANDLED, show_alert=True)
@@ -708,11 +754,14 @@ class SalesBot:
                 await context.bot.send_message(order["tg_id"], T.rejected(self.cfg.support), parse_mode=HTML)
             except TelegramError as exc:
                 log.info("could not notify user %s: %s", order["tg_id"], exc)
-            await self._mark_decided(query.message, T.rejected_by(admin.first_name or str(admin.id)))
+            suffix = T.rejected_by(admin.first_name or str(admin.id))
+            await self._mark_decided(query.message, suffix)
+            await self._close_receipts(context.bot, order_id, suffix, query.message)
 
     # ---- admin commands ----------------------------------------------------
     async def cmd_admin(self, update: Update, context: Ctx) -> None:
-        await update.effective_message.reply_text(T.ADMIN_HELP, parse_mode=HTML)
+        help_text = T.ADMIN_HELP if self.cfg.is_admin(update.effective_user.id) else T.REVIEWER_HELP
+        await update.effective_message.reply_text(help_text, parse_mode=HTML)
 
     async def cmd_stats(self, update: Update, context: Ctx) -> None:
         await update.effective_message.reply_text(T.stats_text(self.db.stats()), parse_mode=HTML)
@@ -723,7 +772,7 @@ class SalesBot:
             await update.effective_message.reply_text("رسید در انتظاری نیست. ✅")
             return
         for order in orders[:15]:
-            await self._notify_admins(context, order["id"])
+            await self._notify_staff(context.bot, order["id"], only=update.effective_user.id)
 
     async def cmd_plans(self, update: Update, context: Ctx) -> None:
         await update.effective_message.reply_text(T.plans_text(self.db.list_plans(active_only=False)), parse_mode=HTML)
@@ -797,20 +846,220 @@ class SalesBot:
         if user is None:
             await update.effective_message.reply_text("کاربری پیدا نشد.")
             return
-        lines = [
-            f"👤 {html.escape(user['first_name'] or '')}"
-            + (f" @{html.escape(user['username'])}" if user["username"] else "")
-            + f" | <code>{user['tg_id']}</code>",
-            f"اکانت تست: {'گرفته' if user['trial_used'] else 'نگرفته'}",
-            "",
-            "📦 اشتراک‌ها:",
-        ]
+        await self._send_user_card(context.bot, update.effective_chat.id, user)
+
+    async def _send_user_card(self, bot: Bot, chat_id: int, user: sqlite3.Row) -> None:
+        """A user's subscriptions with live status, recent orders, and buttons for staff."""
         services = self.db.user_services(user["tg_id"])
-        lines += [f"• <code>{html.escape(s['email'])}</code>" for s in services] or ["—"]
-        lines += ["", "🧾 آخرین سفارش‌ها:"]
-        orders = self.db.user_orders(user["tg_id"])
-        lines += [f"• #{o['id']} | {o['status']} | {fa(o['final_price'])} تومان" for o in orders] or ["—"]
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=HTML)
+        shown = services[-10:]
+        statuses = await asyncio.gather(*(self.shop.status(s) for s in shown), return_exceptions=True)
+        blocks, rows = [], []
+        for number, (service, status) in enumerate(zip(shown, statuses), 1):
+            plan = self.db.get_plan(service["plan_id"]) if service["plan_id"] else None
+            if isinstance(status, BaseException):
+                log.info("status of %s failed: %s", service["email"], status)
+                status = None
+            blocks.append((number, T.plan_title(plan, service), status, service["email"]))
+            row = [(f"🔗 لینک {fa(number)}", f"slink:{service['id']}")]
+            if not service["is_trial"]:
+                row.append((f"🔄 تمدید دستی {fa(number)}", f"mren:{service['id']}"))
+            rows.append(row)
+        rows.append([("🎁 اشتراک دستی جدید", f"give:{user['tg_id']}")])
+        text = T.user_info(user, blocks, self.db.user_orders(user["tg_id"]), hidden=len(services) - len(shown))
+        await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=inline(rows))
+
+    # ---- subscriptions made or renewed by hand (admins and reviewers) ---------
+    async def cmd_give(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        args = [en_digits(a) for a in context.args]
+        if not args or len(args) > 3:
+            await message.reply_text(T.GIVE_USAGE, parse_mode=HTML)
+            return
+        customer = self.db.find_user(args[0])
+        if customer is None:
+            await message.reply_text(T.GIVE_NO_USER)
+            return
+        if len(args) == 1:
+            await self._send_give_choices(context.bot, message.chat_id, customer)
+            return
+        try:
+            if len(args) == 2:
+                plan = self.db.get_plan(int(args[1]))
+                if plan is None or not plan["active"]:
+                    await message.reply_text(T.PLAN_GONE)
+                    return
+                title, gb, days = plan["title"], float(plan["gb"]), int(plan["days"])
+                data = f"giveok:{customer['tg_id']}:{plan['id']}"
+            else:
+                gb, days = float(args[1]), int(args[2])
+                if not (0 < gb <= 10000 and 1 <= days <= 3650):
+                    await message.reply_text(T.GIVE_BAD_SIZE)
+                    return
+                title, data = T.custom_title(gb), f"giveok:{customer['tg_id']}:{gb:g}:{days}"
+        except ValueError:
+            await message.reply_text(T.GIVE_USAGE, parse_mode=HTML)
+            return
+        await message.reply_text(
+            T.give_confirm(T.person(customer), title, gb, days),
+            parse_mode=HTML,
+            reply_markup=inline([[("✅ بساز", data), CANCEL_BUTTON]]),
+        )
+
+    async def _send_give_choices(self, bot: Bot, chat_id: int, customer: sqlite3.Row) -> None:
+        plans = self.db.list_plans()
+        if not plans:
+            await bot.send_message(chat_id, T.NO_PLANS)
+            return
+        rows = [[(T.plan_button(p), f"givep:{customer['tg_id']}:{p['id']}")] for p in plans] + [[CANCEL_BUTTON]]
+        await bot.send_message(chat_id, T.give_choose(T.person(customer)), reply_markup=inline(rows))
+
+    @staticmethod
+    def _who(user) -> str:
+        handle = f"@{user.username}" if user.username else str(user.id)
+        return f"{user.first_name or user.id} ({handle})"
+
+    async def _edit(self, query, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+        try:
+            await query.message.edit_text(text, parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
+        except BadRequest:
+            await query.message.reply_text(text, parse_mode=HTML, reply_markup=markup, disable_web_page_preview=True)
+
+    def _claim(self, query) -> bool:
+        """True the first time a confirmation message is acted on: a double tap must not give twice."""
+        key = (query.message.chat_id, query.message.message_id)
+        if key in self._done:
+            return False
+        if len(self._done) > 10000:
+            self._done.clear()
+        self._done.add(key)
+        return True
+
+    async def _send_to_customer(self, bot: Bot, service: sqlite3.Row, text: str) -> bool:
+        try:
+            await self._send_link(bot, service["tg_id"], service, text)
+        except Forbidden:
+            self.db.mark_blocked(service["tg_id"])
+            return False
+        except TelegramError as exc:
+            log.warning("could not send a subscription to %s: %s", service["tg_id"], exc)
+            return False
+        return True
+
+    async def _tell_admins(self, bot: Bot, text: str, actor_id: int) -> None:
+        for admin in sorted(self.cfg.admin_ids - {actor_id}):
+            try:
+                await bot.send_message(admin, text, parse_mode=HTML)
+            except TelegramError as exc:
+                log.info("could not notify admin %s: %s", admin, exc)
+
+    async def _cb_staff(self, update: Update, context: Ctx, action: str, rest: str) -> None:
+        query = update.callback_query
+        bot = context.bot
+        staff = query.from_user
+        if action == "staffx":
+            await query.answer()
+            await self._edit(query, T.STAFF_CANCELLED)
+            return
+
+        if action == "slink":
+            service = self.db.get_service(int(rest))
+            if service is None:
+                await query.answer(T.INVALID, show_alert=True)
+                return
+            await query.answer()
+            link = html.escape(self.shop.sub_link(service))
+            await bot.send_message(query.message.chat_id, f"🔗 <code>{link}</code>", parse_mode=HTML)
+            return
+
+        if action in ("give", "givep", "giveok"):
+            uid, *details = rest.split(":")
+            customer = self.db.get_user(int(uid))
+            if customer is None:
+                await query.answer(T.INVALID, show_alert=True)
+                return
+            if action == "give":
+                await query.answer()
+                await self._send_give_choices(bot, query.message.chat_id, customer)
+                return
+            plan = None
+            if len(details) == 1:  # one of the plans
+                plan = self.db.get_plan(int(details[0]))
+                if plan is None or not plan["active"]:
+                    await query.answer(T.PLAN_GONE, show_alert=True)
+                    return
+                title, gb, days = plan["title"], float(plan["gb"]), int(plan["days"])
+            elif len(details) == 2 and action == "giveok":  # a custom size and length
+                gb, days = float(details[0]), int(details[1])
+                if not (0 < gb <= 10000 and 1 <= days <= 3650):
+                    raise ValueError("bad size")
+                title = T.custom_title(gb)
+            else:
+                raise ValueError(rest)
+            if action == "givep":
+                await query.answer()
+                markup = inline([[("✅ بساز", f"giveok:{uid}:{plan['id']}"), CANCEL_BUTTON]])
+                await self._edit(query, T.give_confirm(T.person(customer), title, gb, days), markup)
+                return
+            if not self._claim(query):
+                await query.answer(T.STAFF_DONE_ALREADY, show_alert=True)
+                return
+            await query.answer(T.WORKING)
+            try:
+                service = await self.shop.give(customer["tg_id"], gb, days, plan["id"] if plan else None, staff.id)
+            except (ShopError, PanelError) as exc:
+                log.error("manual subscription for %s failed: %s", customer["tg_id"], exc)
+                self._done.discard((query.message.chat_id, query.message.message_id))
+                await query.message.reply_text(T.manual_error(str(exc)), parse_mode=HTML)
+                return
+            link = self.shop.sub_link(service)
+            delivered = await self._send_to_customer(bot, service, T.manual_ready(title, gb, days, link))
+            await self._edit(query, T.staff_done(link, delivered))
+            await self._tell_admins(bot, T.audit_give(self._who(staff), T.person(customer), title, gb, days), staff.id)
+            return
+
+        # mren / mrenp / mrenok: renew one subscription by hand
+        sid, *details = rest.split(":")
+        service = self.db.get_service(int(sid))
+        if service is None or not service["active"] or service["is_trial"]:
+            await query.answer(T.INVALID, show_alert=True)
+            return
+        customer = self.db.get_user(service["tg_id"])
+        current = self.db.get_plan(service["plan_id"]) if service["plan_id"] else None
+        title = T.plan_title(current, service)
+        who = T.person(customer) if customer is not None else str(service["tg_id"])
+        if action == "mren":
+            plans = self.db.list_plans()
+            if not plans:
+                await query.answer(T.NO_PLANS, show_alert=True)
+                return
+            await query.answer()
+            rows = [[(T.plan_button(p), f"mrenp:{sid}:{p['id']}")] for p in plans] + [[CANCEL_BUTTON]]
+            await bot.send_message(query.message.chat_id, T.renew_choose(who, title), reply_markup=inline(rows))
+            return
+        plan = self.db.get_plan(int(details[0])) if len(details) == 1 else None
+        if plan is None or not plan["active"]:
+            await query.answer(T.PLAN_GONE, show_alert=True)
+            return
+        if action == "mrenp":
+            await query.answer()
+            markup = inline([[("✅ تمدید کن", f"mrenok:{sid}:{plan['id']}"), CANCEL_BUTTON]])
+            await self._edit(query, T.renew_confirm(who, title, plan), markup)
+            return
+        if not self._claim(query):
+            await query.answer(T.STAFF_DONE_ALREADY, show_alert=True)
+            return
+        await query.answer(T.WORKING)
+        try:
+            await self.shop.renew_by_hand(service, plan, staff.id)
+        except (ShopError, PanelError) as exc:
+            log.error("manual renewal of %s failed: %s", service["email"], exc)
+            self._done.discard((query.message.chat_id, query.message.message_id))
+            await query.message.reply_text(T.manual_error(str(exc)), parse_mode=HTML)
+            return
+        link = self.shop.sub_link(service)
+        delivered = await self._send_to_customer(bot, service, T.service_ready(plan, link, renewed=True))
+        await self._edit(query, T.staff_done(link, delivered))
+        await self._tell_admins(bot, T.audit_renew(self._who(staff), who, plan), staff.id)
 
     async def cmd_inbounds(self, update: Update, context: Ctx) -> None:
         try:

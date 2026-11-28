@@ -144,8 +144,8 @@ configure() {
 
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
-    local webapp_lines=""  # keep the Mini App settings made with "bash install.sh webapp"
-    [[ -f $ENV_FILE ]] && webapp_lines=$(grep -E '^WEBAPP_' "$ENV_FILE" || true)
+    local kept_lines=""  # keep the settings these questions don't cover: reviewers and the Mini App
+    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|WEBAPP_[A-Z]+)=' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF
@@ -171,7 +171,7 @@ DB_PATH=$APP_DIR/data/bot.db
 REMINDER_HOURS=6
 BACKUP_HOURS=24
 EOF
-        if [[ -n $webapp_lines ]]; then printf '%s\n' "$webapp_lines" >>"$ENV_FILE"; fi
+        if [[ -n $kept_lines ]]; then printf '%s\n' "$kept_lines" >>"$ENV_FILE"; fi
     )
     chown "root:$RUN_USER" "$ENV_FILE"
     chmod 640 "$ENV_FILE"

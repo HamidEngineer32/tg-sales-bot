@@ -43,6 +43,8 @@ class Config:
     db_path: str
     reminder_hours: int
     backup_hours: int
+    # Staff who check receipts and give subscriptions by hand, without the other admin powers
+    reviewer_ids: frozenset[int] = frozenset()
     # Mini App (the customer page behind the bot's "Open" button). Off while webapp_port is 0.
     webapp_url: str = ""  # public https address of the page, used for the bot's menu button
     webapp_port: int = 0  # port of the built-in web server
@@ -52,6 +54,10 @@ class Config:
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
+
+    def is_staff(self, tg_id: int) -> bool:
+        """Admins and reviewers: both get receipts and can give subscriptions by hand."""
+        return tg_id in self.admin_ids or tg_id in self.reviewer_ids
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
@@ -119,6 +125,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             db_path=get("DB_PATH", "data/bot.db"),
             reminder_hours=int(get("REMINDER_HOURS", "6")),
             backup_hours=int(get("BACKUP_HOURS", "24")),
+            reviewer_ids=frozenset(_ints(get("REVIEWER_IDS", ""))),
             webapp_url=webapp_url,
             webapp_port=webapp_port,
             webapp_host=get("WEBAPP_HOST", "0.0.0.0"),

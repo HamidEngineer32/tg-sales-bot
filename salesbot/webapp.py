@@ -362,6 +362,7 @@ class MiniApp:
             "services": views,
             "plans": [plan_view(p) for p in self.db.list_plans()],
             "devices": self.cfg.ip_limit,
+            "renew_offer": self._renew_offer(user_id),
             "devices_text": fa(self.cfg.ip_limit),
             "referral": {
                 "link": f"https://t.me/{bot_name}?start=ref_{user_id}",
@@ -372,6 +373,11 @@ class MiniApp:
                 "codes": [{"code": c["code"], "percent": fa(c["percent"])} for c in self.db.user_reward_codes(user_id)],
             },
         }
+
+    def _renew_offer(self, user_id: int) -> str:
+        """The renewal discount waiting for this user, as Persian text ("" if none)."""
+        code = self.db.renewal_code(user_id)
+        return fa(code["percent"]) if code is not None else ""
 
     async def _action_body(self, request: web.Request) -> tuple[dict | None, dict, web.Response | None]:
         try:

@@ -517,6 +517,9 @@
     openSheet(
       "تمدید اشتراک",
       h("p", { class: "muted", text: `«${service.title}» — حجمش دوباره پر می‌شه و روزهای پلن به اشتراکت اضافه می‌شه.` }),
+      data.renew_offer
+        ? h("div", { class: "note info", text: `🎁 ${data.renew_offer}٪ تخفیف تمدید داری؛ خودکار روی سفارشت اعمال می‌شه.` })
+        : null,
       h(
         "div",
         { class: "list" },

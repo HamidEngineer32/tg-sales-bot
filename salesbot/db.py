@@ -322,6 +322,14 @@ class DB:
         if cur.rowcount == 1:
             self._run("UPDATE discount_codes SET used = used + 1 WHERE code = ?", (code.upper(),))
 
+    def renewal_code(self, tg_id: int) -> sqlite3.Row | None:
+        """The user's unused, unexpired renewal discount code (personal codes starting with T)."""
+        return self._one(
+            "SELECT * FROM discount_codes WHERE owner_id = ? AND code LIKE 'T%' AND active = 1 AND used < max_uses"
+            " AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
+            (tg_id, _now()),
+        )
+
     def user_reward_codes(self, tg_id: int) -> list[sqlite3.Row]:
         return self._all(
             "SELECT * FROM discount_codes WHERE owner_id = ? AND active = 1 AND used < max_uses ORDER BY created_at",

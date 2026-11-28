@@ -493,7 +493,20 @@ class SalesBot:
         order_id = self.db.create_order(
             user_id, plan_id, kind, int(plan["price"]), service_id, gb=float(plan["gb"]), days=int(plan["days"])
         )
-        return self.db.get_order(order_id)
+        order = self.db.get_order(order_id)
+        return self._apply_renewal_code(order) if kind == "renew" else order
+
+    def _apply_renewal_code(self, order: sqlite3.Row) -> sqlite3.Row:
+        """Put the user's renewal discount (from an expiry reminder) on a renewal order by itself."""
+        code = self.db.renewal_code(order["tg_id"])
+        if code is None:
+            return order
+        try:
+            percent = self.shop.check_code(code["code"], order["tg_id"])
+        except ShopError:
+            return order
+        self.db.set_order_discount(order["id"], code["code"], apply_discount(int(order["price"]), percent))
+        return self.db.get_order(order["id"])
 
     async def _post_order(self, bot: Bot, chat_id: int, order: sqlite3.Row) -> None:
         plan = self.db.get_plan(order["plan_id"])
@@ -1315,12 +1328,14 @@ class SalesBot:
             reason = reminder_reason(status, int(service["reminded_at"]), int(time.time()))
             if reason is None:
                 continue
+            offer = self.shop.renewal_offer(service["tg_id"])
+            text = T.reminder(reason, status) + (T.renewal_offer(offer) if offer is not None else "")
             try:
                 await app.bot.send_message(
                     service["tg_id"],
-                    T.reminder(reason, status),
+                    text,
                     parse_mode=HTML,
-                    reply_markup=inline([[("🔄 تمدید", f"svc:{service['id']}:renew")]]),
+                    reply_markup=inline([[(T.renew_button(offer), f"svc:{service['id']}:renew")]]),
                 )
             except Forbidden:
                 self.db.mark_blocked(service["tg_id"])

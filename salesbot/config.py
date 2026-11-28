@@ -43,6 +43,9 @@ class Config:
     db_path: str
     reminder_hours: int
     backup_hours: int
+    # Personal renewal discount offered in expiry reminders (percent, 0 = off) and how many days it lasts
+    renew_discount: int = 0
+    renew_discount_days: int = 7
     # Devices (simultaneous IPs) per subscription, enforced by 3x-ui's IP limit with Fail2ban. 0 = no limit.
     ip_limit: int = 0
     # Staff who check receipts and give subscriptions by hand, without the other admin powers
@@ -98,6 +101,10 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     try:
         if not 0 <= int(get("IP_LIMIT", "0")) <= 100:
             raise ConfigError("IP_LIMIT must be between 0 (no limit) and 100")
+        if not 0 <= int(get("RENEW_DISCOUNT", "0")) <= 100:
+            raise ConfigError("RENEW_DISCOUNT must be a percent between 0 (off) and 100")
+        if not 1 <= int(get("RENEW_DISCOUNT_DAYS", "7")) <= 365:
+            raise ConfigError("RENEW_DISCOUNT_DAYS must be between 1 and 365")
         webapp_port = int(get("WEBAPP_PORT", "0"))
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
@@ -131,6 +138,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             backup_hours=int(get("BACKUP_HOURS", "24")),
             reviewer_ids=frozenset(_ints(get("REVIEWER_IDS", ""))),
             ip_limit=int(get("IP_LIMIT", "0")),
+            renew_discount=int(get("RENEW_DISCOUNT", "0")),
+            renew_discount_days=int(get("RENEW_DISCOUNT_DAYS", "7")),
             webapp_url=webapp_url,
             webapp_port=webapp_port,
             webapp_host=get("WEBAPP_HOST", "0.0.0.0"),

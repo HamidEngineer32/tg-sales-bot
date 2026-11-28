@@ -16,6 +16,7 @@ from .utils import DAY_MS, GB, now_ms, random_code, random_id
 log = logging.getLogger(__name__)
 
 REFERRAL_CODE_DAYS = 60
+RENEWAL_CODE_PREFIX = "T"  # referral rewards start with R, so the two never mix
 
 
 class ShopError(Exception):
@@ -262,6 +263,21 @@ class Shop:
             self.db.record_code_use(order["discount_code"], order["tg_id"], order_id)
         referral = self.reward_referrer(order["tg_id"]) if order["final_price"] > 0 else None
         return Fulfilment(service=self.db.get_service(service["id"]), created=created, referral=referral)
+
+    def renewal_offer(self, tg_id: int) -> sqlite3.Row | None:
+        """The user's personal one-time renewal discount (RENEW_DISCOUNT), reusing one still valid."""
+        if self.cfg.renew_discount <= 0:
+            return None
+        existing = self.db.renewal_code(tg_id)
+        if existing is not None:
+            return existing
+        expires = int(time.time()) + self.cfg.renew_discount_days * 86400
+        for _ in range(5):
+            code = random_code(RENEWAL_CODE_PREFIX, 7)
+            if self.db.add_code(code, self.cfg.renew_discount, max_uses=1, expires_at=expires, owner_id=tg_id):
+                return self.db.get_code(code)
+        log.error("could not create a unique renewal code for %s", tg_id)
+        return None
 
     def reward_referrer(self, tg_id: int) -> tuple[int, str] | None:
         """On a referred user's first paid order, give the referrer a one-time discount code."""

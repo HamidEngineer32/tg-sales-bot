@@ -251,6 +251,18 @@ def support_text(support: str) -> str:
     return f"💬 برای پشتیبانی به {html.escape(support)} پیام بده."
 
 
+def renewal_offer(code: sqlite3.Row) -> str:
+    until = f"تا {jalali_date(code['expires_at'] * 1000)} " if code["expires_at"] else ""
+    return (
+        f"\n\n🎁 اگه {until}تمدید کنی، {fa(code['percent'])}٪ تخفیف داری. "
+        "دکمه‌ی زیر رو بزن؛ تخفیف خودکار روی سفارشت اعمال می‌شه."
+    )
+
+
+def renew_button(code: sqlite3.Row | None) -> str:
+    return f"🔄 تمدید با {fa(code['percent'])}٪ تخفیف" if code is not None else "🔄 تمدید"
+
+
 def reminder(reason: str, st: ServiceStatus) -> str:
     if reason == "days":
         return f"⏰ اشتراکت {fa(st.days_left)} روز دیگه تموم می‌شه. برای این‌که قطع نشی، همین الان تمدیدش کن."

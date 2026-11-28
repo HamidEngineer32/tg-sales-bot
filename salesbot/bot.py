@@ -47,6 +47,8 @@ HTML = ParseMode.HTML
 Ctx = ContextTypes.DEFAULT_TYPE
 # /start payloads the Mini App uses to hand a purchase over to the chat
 DEEP_LINK = re.compile(r"(buy_\d+|renew_\d+(_\d+)?|trial)")
+# /start ad_<name>: which ad brought a new user (Telegram allows up to 64 characters in total)
+AD_LINK = re.compile(r"ad_([A-Za-z0-9_]{1,40})")
 # Buttons only staff (admins and reviewers) may press: subscriptions made or renewed by hand
 STAFF_ACTIONS = {"give", "givep", "giveok", "mren", "mrenp", "mrenok", "slink", "staffx"}
 # Plan editor buttons (admins only)
@@ -134,6 +136,8 @@ class SalesBot:
             "broadcast": self.cmd_broadcast,
             "inbounds": self.cmd_inbounds,
             "applylimit": self.cmd_applylimit,
+            "adlink": self.cmd_adlink,
+            "ads": self.cmd_ads,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -314,6 +318,9 @@ class SalesBot:
         arg = context.args[0] if context.args else ""
         if is_new and arg.startswith("ref_") and arg[4:].isdigit():
             self.db.add_referral(int(arg[4:]), user.id)
+        ad = AD_LINK.fullmatch(arg)
+        if is_new and ad:
+            self.db.set_source(user.id, ad.group(1).lower())
         action = arg if DEEP_LINK.fullmatch(arg) else ""
         context.user_data.clear()
         if not await self._is_member(context.bot, user.id):
@@ -1264,6 +1271,27 @@ class SalesBot:
         delivered = await self._send_to_customer(bot, service, text)
         await self._edit(query, T.staff_done(link, delivered))
         await self._tell_admins(bot, T.audit_renew(self._who(staff), who, plan), staff.id)
+
+    async def cmd_adlink(self, update: Update, context: Ctx) -> None:
+        name = (context.args[0] if context.args else "").lower()
+        if not AD_LINK.fullmatch(f"ad_{name}"):
+            await update.effective_message.reply_text(T.ADLINK_USAGE, parse_mode=HTML)
+            return
+        link = f"https://t.me/{context.bot.username}?start=ad_{name}"
+        await update.effective_message.reply_text(T.adlink(name, link), parse_mode=HTML, disable_web_page_preview=True)
+
+    async def cmd_ads(self, update: Update, context: Ctx) -> None:
+        days = 0
+        if context.args:
+            try:
+                days = int(en_digits(context.args[0]))
+            except ValueError:
+                days = -1
+            if days <= 0:
+                await update.effective_message.reply_text(T.ADS_USAGE, parse_mode=HTML)
+                return
+        since = int(time.time()) - days * 86400 if days else 0
+        await update.effective_message.reply_text(T.ads_report(self.db.source_report(since), days), parse_mode=HTML)
 
     async def cmd_applylimit(self, update: Update, context: Ctx) -> None:
         if self.cfg.ip_limit <= 0:

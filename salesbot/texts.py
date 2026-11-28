@@ -80,6 +80,8 @@ ADMIN_HELP = (
     "/broadcast  پیام همگانی\n"
     "/inbounds  ورودی‌های پنل (برای INBOUND_IDS)\n"
     "/applylimit  اعمال محدودیت تعداد دستگاه (IP_LIMIT) روی اشتراک‌های قبلی\n"
+    "/adlink  اسم: لینک جدا برای یه تبلیغ\n"
+    "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -421,6 +423,7 @@ def user_info(
     lines = [
         f"👤 {html.escape(user['first_name'] or '')}{username} | <code>{user['tg_id']}</code>",
         f"🎁 اکانت تست: {'گرفته' if user['trial_used'] else 'نگرفته'}",
+        f"📈 از کجا اومده: {source_name(user['source'] or ('~ref' if user['referrer_id'] else '~direct'))}",
         "",
         "📦 <b>اشتراک‌ها:</b>",
     ]
@@ -561,6 +564,8 @@ ADMIN_COMMANDS = [
     ("give", "ساخت اشتراک دستی"),
     ("broadcast", "پیام همگانی"),
     ("applylimit", "اعمال محدودیت دستگاه روی اشتراک‌های قبلی"),
+    ("ads", "نتیجه‌ی لینک‌های تبلیغ"),
+    ("adlink", "ساختن لینک برای یه تبلیغ"),
     ("inbounds", "ورودی‌های پنل"),
 ]
 
@@ -584,4 +589,39 @@ def bot_description(brand: str, trial: bool, referral: bool) -> str:
     if referral:
         lines.append("• با دعوت دوستات کد تخفیف هدیه بگیری")
     lines += ["", "برای شروع، دکمه‌ی «شروع» رو بزن 👇"]
+    return "\n".join(lines)
+
+
+# ---- ad tracking ------------------------------------------------------------------------------
+ADLINK_USAGE = (
+    "فرمت درست: <code>/adlink اسم</code>\n"
+    "اسم فقط حروف انگلیسی، عدد و _ (حداکثر ۴۰ حرف)، مثلاً <code>/adlink techchannel</code>"
+)
+ADS_USAGE = "فرمت درست: <code>/ads</code> برای همه‌ی زمان‌ها، یا <code>/ads 30</code> برای کاربرهای ۳۰ روز اخیر."
+
+
+def source_name(src: str) -> str:
+    return {"~ref": "دعوت دوستان", "~direct": "بدون لینک تبلیغ"}.get(src, f"تبلیغ «{src}»")
+
+
+def adlink(name: str, link: str) -> str:
+    return (
+        f"🔗 لینک تبلیغ «{html.escape(name)}»:\n<code>{html.escape(link)}</code>\n\n"
+        "همین لینک رو توی پست تبلیغ بذار. هر کس اولین بار از این لینک ربات رو استارت کنه، "
+        "به حساب این تبلیغ نوشته می‌شه. نتیجه رو با /ads ببین."
+    )
+
+
+def ads_report(rows: list[sqlite3.Row], days: int) -> str:
+    period = f"کاربرهای {fa(days)} روز اخیر" if days else "همه‌ی کاربرها"
+    lines = [f"📈 <b>از کجا اومدن؟</b> ({period})", ""]
+    if not rows:
+        lines.append("هنوز کاربری توی این بازه نیومده.")
+    for r in rows:
+        rate = f" ({fa(round(100 * r['buyers'] / r['users']))}٪)" if r["users"] else ""
+        lines.append(
+            f"• {html.escape(source_name(r['src']))}: {fa(r['users'])} نفر، {fa(r['buyers'])} خریدار{rate}، "
+            f"{toman(int(r['sales']))} تومان"
+        )
+    lines += ["", "فروش یعنی جمع همه‌ی خریدها و تمدیدهای تأییدشده‌ی همین کاربرها. لینک تبلیغ جدید: /adlink"]
     return "\n".join(lines)

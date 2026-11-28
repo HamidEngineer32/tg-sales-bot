@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS users (
     referrer_id  INTEGER,
     joined_at    INTEGER NOT NULL,
     trial_used   INTEGER NOT NULL DEFAULT 0,
-    blocked      INTEGER NOT NULL DEFAULT 0
+    blocked      INTEGER NOT NULL DEFAULT 0,
+    source       TEXT                          -- the ad link a new user came from (/start ad_<name>)
 );
 CREATE TABLE IF NOT EXISTS plans (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,10 +105,10 @@ class DB:
 
     def _migrate(self) -> None:
         """Add the columns that databases made by older versions don't have yet."""
-        order_columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(orders)")}
-        for column, kind in (("gb", "REAL"), ("days", "INTEGER")):
-            if column not in order_columns:
-                self.conn.execute(f"ALTER TABLE orders ADD COLUMN {column} {kind}")
+        for table, column, kind in (("orders", "gb", "REAL"), ("orders", "days", "INTEGER"), ("users", "source", "TEXT")):
+            columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
+            if column not in columns:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
     def dump_bytes(self) -> bytes:
         """A consistent copy of the whole database as an SQLite file image (for backups)."""
@@ -150,6 +151,30 @@ class DB:
         if query.isdigit():
             return self.get_user(int(query))
         return self._one("SELECT * FROM users WHERE lower(username) = lower(?)", (query,))
+
+    def set_source(self, tg_id: int, source: str) -> None:
+        self._run("UPDATE users SET source = ? WHERE tg_id = ? AND source IS NULL", (source, tg_id))
+
+    def source_report(self, since: int = 0) -> list[sqlite3.Row]:
+        """Per source of users who joined since `since`: users, buyers and their approved sales.
+
+        Sources: the ad name, '~ref' for invited users, '~direct' for everyone else."""
+        return self._all(
+            """
+            SELECT CASE WHEN u.source IS NOT NULL THEN u.source
+                        WHEN u.referrer_id IS NOT NULL THEN '~ref' ELSE '~direct' END AS src,
+                   COUNT(*) AS users,
+                   SUM(CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE o.tg_id = u.tg_id
+                                         AND o.status = 'approved' AND o.final_price > 0) THEN 1 ELSE 0 END) AS buyers,
+                   COALESCE(SUM((SELECT SUM(o.final_price) FROM orders o
+                                 WHERE o.tg_id = u.tg_id AND o.status = 'approved')), 0) AS sales
+            FROM users u
+            WHERE u.joined_at >= ?
+            GROUP BY src
+            ORDER BY sales DESC, users DESC
+            """,
+            (since,),
+        )
 
     def all_user_ids(self) -> list[int]:
         return [row["tg_id"] for row in self._all("SELECT tg_id FROM users WHERE blocked = 0")]

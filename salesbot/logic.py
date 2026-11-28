@@ -160,13 +160,15 @@ class Shop:
     async def renew_service(self, service: sqlite3.Row, plan: sqlite3.Row) -> None:
         email = service["email"]
         client = await self.panel.get_client(email)
-        client["expiryTime"] = renewed_expiry(int(client.get("expiryTime") or 0), int(plan["days"]), now_ms())
-        client["totalGB"] = int(float(plan["gb"]) * GB)
-        client["enable"] = True
+        changes = {
+            "expiryTime": renewed_expiry(int(client.get("expiryTime") or 0), int(plan["days"]), now_ms()),
+            "totalGB": int(float(plan["gb"]) * GB),
+            "enable": True,
+        }
         if self.cfg.ip_limit > 0 and not int(client.get("limitIp") or 0):
-            client["limitIp"] = self.cfg.ip_limit  # a limit set by hand in the panel is kept
+            changes["limitIp"] = self.cfg.ip_limit  # a limit set by hand in the panel is kept
         await self.panel.reset_traffic(email)
-        await self.panel.update_client(email, client)
+        await self.panel.update_client(email, changes)
         self.db.set_service_plan(service["id"], plan["id"])
 
     async def give(self, tg_id: int, gb: float, days: int, plan_id: int | None, staff_id: int) -> sqlite3.Row:
@@ -203,8 +205,7 @@ class Shop:
                 if int(client.get("limitIp") or 0) > 0:
                     kept += 1
                     continue
-                client["limitIp"] = self.cfg.ip_limit
-                await self.panel.update_client(service["email"], client)
+                await self.panel.update_client(service["email"], {"limitIp": self.cfg.ip_limit})
                 changed += 1
             except PanelError as exc:
                 log.warning("device limit for %s failed: %s", service["email"], exc)

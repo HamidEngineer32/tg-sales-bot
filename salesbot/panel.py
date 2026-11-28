@@ -65,8 +65,12 @@ class Panel:
             return dict(obj)
         raise PanelError(f"unexpected client payload for {email}")
 
-    async def update_client(self, email: str, client: dict) -> Any:
-        payload = {k: v for k, v in client.items() if k not in {"inboundIds", "externalIds", "traffic", "clientStats"}}
+    async def update_client(self, email: str, changes: dict) -> Any:
+        """Change some fields of a client; the fields left out keep their values.
+
+        Only the changes are sent: what /clients/get returns is the panel's stored record, whose
+        "id" is a row number, not the client UUID the update expects, so it cannot be sent back."""
+        payload = {**changes, "email": email}
         return await self._call("POST", f"panel/api/clients/update/{self._email(email)}", payload)
 
     async def traffic(self, email: str) -> dict:

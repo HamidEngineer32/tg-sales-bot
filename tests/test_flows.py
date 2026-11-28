@@ -89,8 +89,8 @@ class FakePanel:
     async def reset_traffic(self, email):
         pass
 
-    async def update_client(self, email, client):
-        self.clients[email] = dict(client)
+    async def update_client(self, email, changes):
+        self.clients[email].update(changes)
 
     async def traffic(self, email):
         c = self.clients[email]

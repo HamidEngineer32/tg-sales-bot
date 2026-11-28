@@ -100,7 +100,7 @@ def test_customers_are_told_and_admins_can_apply_it():
             await h.text(ADMIN, "/applylimit")
             await asyncio.sleep(0.2)
             assert "محدودیت ۲ دستگاه اعمال شد" in h.tg.sent("sendMessage", ADMIN)[-1]["text"]
-            assert client["limitIp"] == 0 and h.panel.clients[f"tg{USER}_{order_id}"]["limitIp"] == 2
+            assert h.panel.clients[f"tg{USER}_{order_id}"]["limitIp"] == 2
 
             await h.text(USER, "/applylimit")  # not an admin
             assert "محدودیت" not in h.tg.sent("sendMessage", USER)[-1]["text"]

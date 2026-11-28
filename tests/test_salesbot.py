@@ -161,9 +161,9 @@ class FakePanel:
     async def reset_traffic(self, email):
         self.calls.append(("reset", email))
 
-    async def update_client(self, email, client):
-        self.calls.append(("update", email, dict(client)))
-        self.clients[email] = dict(client)
+    async def update_client(self, email, changes):
+        self.calls.append(("update", email, dict(changes)))
+        self.clients[email].update(changes)
 
     async def traffic(self, email):
         c = self.clients[email]
@@ -338,7 +338,7 @@ def test_panel_get_client_shapes_and_errors():
         run(panel.get_client("d"))
 
 
-def test_panel_update_strips_relations():
+def test_panel_update_sends_only_the_changes():
     seen = {}
 
     def handler(request):
@@ -346,9 +346,44 @@ def test_panel_update_strips_relations():
         seen["body"] = json.loads(request.content)
         return httpx.Response(200, json={"success": True})
 
-    run(make_panel(handler).update_client("tg1_5", {"email": "tg1_5", "inboundIds": [1], "totalGB": 9}))
+    run(make_panel(handler).update_client("tg1_5", {"limitIp": 2}))
     assert seen["url"].endswith("/panel/api/clients/update/tg1_5")
-    assert seen["body"] == {"email": "tg1_5", "totalGB": 9}
+    assert seen["body"] == {"limitIp": 2, "email": "tg1_5"}
+
+
+def test_renewal_never_sends_the_stored_record_back():
+    # /clients/get returns the panel's stored record: "id" is its row number and "uuid" the
+    # VLESS id. The update endpoint reads "id" as the UUID and rejects a number, so a renewal
+    # must send only the fields it changes.
+    record = {
+        "id": 7, "email": "tg1_5", "uuid": "11111111-2222-3333-4444-555555555555", "subId": "abc",
+        "reverse": "", "keepAlive": 0, "limitIp": 0, "totalGB": 10 * GB, "expiryTime": -30 * DAY_MS,
+        "enable": False, "tgId": 1,
+    }
+    bodies = []
+
+    def handler(request):
+        path = request.url.path
+        if "/clients/get/" in path:
+            return httpx.Response(200, json={"success": True, "obj": {"client": record, "inboundIds": [1]}})
+        if "/clients/update/" in path:
+            body = json.loads(request.content)
+            bodies.append(body)
+            if not isinstance(body.get("id", ""), str):
+                return httpx.Response(200, json={"success": False, "msg": "cannot unmarshal number into .id"})
+        return httpx.Response(200, json={"success": True})
+
+    db = DB(":memory:")
+    shop = Shop(load_config({**ENV, "IP_LIMIT": "2"}), db, make_panel(handler))
+    db.upsert_user(1, "u", "U")
+    plan = db.get_plan(db.add_plan("p", 50, 30, 1000))
+    service = db.get_service(db.add_service(1, "tg1_5", "abc", plan["id"], is_trial=False))
+    run(shop.renew_service(service, plan))
+    assert bodies[-1] == {
+        "expiryTime": -60 * DAY_MS, "totalGB": 50 * GB, "enable": True, "limitIp": 2, "email": "tg1_5",
+    }
+    assert run(shop.apply_ip_limit()) == (1, 0, 0)
+    assert bodies[-1] == {"limitIp": 2, "email": "tg1_5"}
 
 
 # ---- texts and bot wiring -------------------------------------------------------

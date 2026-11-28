@@ -11,6 +11,9 @@ import time
 
 from telegram import (
     Bot,
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -101,6 +104,16 @@ class SalesBot:
         private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
         app.add_handler(CommandHandler("start", self.start, filters=private))
         app.add_handler(CommandHandler("cancel", self.cmd_cancel, filters=private))
+        user_commands = {
+            "buy": self.show_plans,
+            "my": self.my_services,
+            "trial": self.trial,
+            "invite": self.referral,
+            "help": self.guide,
+            "support": self.support,
+        }
+        for name, handler in user_commands.items():
+            app.add_handler(CommandHandler(name, self._user_command(handler), filters=private))
         staff_commands = {
             "admin": self.cmd_admin,
             "pending": self.cmd_pending,
@@ -143,6 +156,37 @@ class SalesBot:
         log.info("bot @%s started; admins=%s", app.bot.username, sorted(self.cfg.admin_ids))
         if self.miniapp:
             await self._start_miniapp(app.bot)
+        self._tasks.append(asyncio.create_task(self._set_profile(app.bot)))
+
+    async def _set_profile(self, bot: Bot) -> None:
+        """Description, short description and command menus (users, reviewers, admins) in Telegram."""
+        referral = self.cfg.referral_percent > 0
+        user_menu = [(c, d) for c, d in T.USER_COMMANDS if c != "trial" or self.cfg.trial_enabled]
+        steps = [
+            ("description", bot.set_my_description(T.bot_description(self.cfg.brand, self.cfg.trial_enabled, referral))),
+            ("short description", bot.set_my_short_description(T.bot_short_description(self.cfg.brand))),
+            ("user commands", bot.set_my_commands(self._commands(user_menu), scope=BotCommandScopeDefault())),
+        ]
+        for reviewer in sorted(self.cfg.reviewer_ids - self.cfg.admin_ids):
+            menu = self._commands(T.REVIEWER_COMMANDS + user_menu)
+            steps.append((f"commands of {reviewer}", bot.set_my_commands(menu, scope=BotCommandScopeChat(reviewer))))
+        for admin in sorted(self.cfg.admin_ids):
+            menu = self._commands(T.ADMIN_COMMANDS + user_menu)
+            steps.append((f"commands of {admin}", bot.set_my_commands(menu, scope=BotCommandScopeChat(admin))))
+        for what, call in steps:
+            try:
+                await call
+            except TelegramError as exc:  # e.g. a staff member who never started the bot
+                log.info("could not set the bot's %s: %s", what, exc)
+
+    @staticmethod
+    def _commands(menu: list[tuple[str, str]]) -> list[BotCommand]:
+        seen, commands = set(), []
+        for command, description in menu:
+            if command not in seen:
+                seen.add(command)
+                commands.append(BotCommand(command, description))
+        return commands
 
     async def _start_miniapp(self, bot: Bot) -> None:
         # A broken Mini App must not take the shop down with it: log the problem and keep selling.
@@ -172,6 +216,17 @@ class SalesBot:
     def _admin_only(self, handler):
         async def wrapped(update: Update, context: Ctx) -> None:
             if update.effective_user and self.cfg.is_admin(update.effective_user.id):
+                await handler(update, context)
+
+        return wrapped
+
+    def _user_command(self, handler):
+        """/buy, /my and the like: the same as the menu buttons, including the channel check."""
+
+        async def wrapped(update: Update, context: Ctx) -> None:
+            self._track(update)
+            context.user_data.pop("state", None)
+            if await self._require_member(update, context):
                 await handler(update, context)
 
         return wrapped

@@ -529,3 +529,59 @@ LIMIT_NOT_SET = (
     "اول توی فایل <code>.env</code> مقدار <code>IP_LIMIT</code> رو بذار (مثلاً <code>IP_LIMIT=2</code>)، "
     "ربات رو ری‌استارت کن و بعد دوباره /applylimit رو بزن."
 )
+
+
+# ---- the bot's Telegram profile (set by the bot when it starts) ----------------------------
+# Menus of commands: (command, description). Users see the first list; staff see theirs on top.
+USER_COMMANDS = [
+    ("start", "منوی اصلی"),
+    ("buy", "خرید اشتراک"),
+    ("my", "اشتراک‌های من"),
+    ("trial", "اکانت تست رایگان"),
+    ("invite", "دعوت دوستان و کد تخفیف"),
+    ("help", "آموزش اتصال"),
+    ("support", "پشتیبانی"),
+]
+REVIEWER_COMMANDS = [
+    ("admin", "راهنمای بررسی رسیدها"),
+    ("pending", "رسیدهای در انتظار تأیید"),
+    ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
+    ("give", "ساخت اشتراک دستی"),
+]
+ADMIN_COMMANDS = [
+    ("admin", "راهنمای مدیریت"),
+    ("stats", "آمار فروش"),
+    ("pending", "رسیدهای در انتظار تأیید"),
+    ("plans", "پلن‌ها و ویرایششون"),
+    ("editplan", "ویرایش پلن"),
+    ("addplan", "ساختن پلن"),
+    ("codes", "کدهای تخفیف"),
+    ("addcode", "ساختن کد تخفیف"),
+    ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
+    ("give", "ساخت اشتراک دستی"),
+    ("broadcast", "پیام همگانی"),
+    ("applylimit", "اعمال محدودیت دستگاه روی اشتراک‌های قبلی"),
+    ("inbounds", "ورودی‌های پنل"),
+]
+
+
+def bot_short_description(brand: str) -> str:
+    """Profile 'about' text and link previews (at most 120 characters)."""
+    return f"🚀 {brand} | خرید اشتراک VPN پرسرعت و پایدار، با تحویل فوری و پشتیبانی"
+
+
+def bot_description(brand: str, trial: bool, referral: bool) -> str:
+    """What a new user sees in the empty chat before pressing Start (at most 512 characters)."""
+    lines = [
+        f"👋 به ربات {brand} خوش اومدی!",
+        "",
+        "اینجا می‌تونی:",
+        "• اشتراک VPN پرسرعت و پایدار بخری و فوری تحویل بگیری",
+        "• حجم و تاریخ انقضای اشتراکت رو ببینی و تمدیدش کنی",
+    ]
+    if trial:
+        lines.append("• اکانت تست رایگان بگیری و قبل از خرید امتحانش کنی")
+    if referral:
+        lines.append("• با دعوت دوستات کد تخفیف هدیه بگیری")
+    lines += ["", "برای شروع، دکمه‌ی «شروع» رو بزن 👇"]
+    return "\n".join(lines)

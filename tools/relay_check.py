@@ -18,29 +18,37 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import e2e_check as e2e  # noqa: E402
 
-RETRY_AFTER = 20  # seconds before a failed config is tried again
+RETRY_AFTER = 20  # seconds before a failed config, or a failed call to the bot, is tried again
+CALL_TRIES = 3  # Cloudflare in front of the bot can fail now and then (521, 522...)
 
 
 def call(path: str, payload: dict | None = None) -> dict:
-    """GET (or POST `payload` to) the bot's relay API."""
+    """GET (or POST `payload` to) the bot's relay API. A network error or a 5xx is tried again."""
     url = os.environ["BOT_URL"].rstrip("/") + path
     data = json.dumps(payload).encode() if payload is not None else None
-    request = urllib.request.Request(
-        url,
-        data=data,
-        headers={
-            "X-Relay-Secret": os.environ["RELAY_SECRET"],
-            "Content-Type": "application/json",
-            "User-Agent": "zyron-relay-check",
-        },
-    )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.loads(response.read().decode())
+    headers = {
+        "X-Relay-Secret": os.environ["RELAY_SECRET"],
+        "Content-Type": "application/json",
+        "User-Agent": "zyron-relay-check",
+    }
+    for attempt in range(1, CALL_TRIES + 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers), timeout=30) as response:
+                return json.loads(response.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500 or attempt == CALL_TRIES:
+                raise  # 404 is a wrong secret: trying again won't help
+        except OSError:  # URLError, timeouts, connection resets
+            if attempt == CALL_TRIES:
+                raise
+        time.sleep(RETRY_AFTER)
+    raise AssertionError("unreachable")
 
 
 def run_checks(config: dict) -> list[dict]:

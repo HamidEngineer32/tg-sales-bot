@@ -5,6 +5,7 @@ import importlib.util
 import json
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -96,7 +97,8 @@ def test_endpoints_need_the_secret_and_make_the_monitoring_client(tmp_path, monk
                     response = await client.get(f"/api/relay/files/{name}", headers=relay())
                     assert response.status == 200 and await response.read() == (TOOLS / name).read_bytes()
                 assert (await client.get("/api/relay/files/..%2Fsalesbot%2Fbot.py", headers=relay())).status == 404
-                assert (await client.get("/api/relay/files/xray", headers=relay())).status == 404  # no x-ui here
+                missing = await client.get("/api/relay/files/xray", headers=relay())  # no x-ui here
+                assert missing.status == 503 and "cannot read it" in (await missing.json())["error"]
                 fake_xray = tmp_path / "xray"
                 fake_xray.write_bytes(b"\x7fELF fake")
                 monkeypatch.setattr(webapp, "XRAY_BINARY", fake_xray)
@@ -234,3 +236,45 @@ def test_check_script_retries_and_reports(monkeypatch):
     sent.clear()
     rc.main()
     assert sent[-1][1] == {"error": "FileNotFoundError: xray"}
+
+
+class FakeResponse:
+    def __init__(self, body):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.body
+
+
+def test_check_script_tries_the_bot_again(monkeypatch):
+    rc = load_relay_check()
+    monkeypatch.setattr(rc, "RETRY_AFTER", 0)
+    monkeypatch.setenv("BOT_URL", "https://bot/")
+    monkeypatch.setenv("RELAY_SECRET", SECRET)
+    answers = []
+
+    def urlopen(request, timeout):
+        assert request.full_url == "https://bot/api/relay/config" and request.get_header("X-relay-secret") == SECRET
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return FakeResponse(answer)
+
+    monkeypatch.setattr(rc.urllib.request, "urlopen", urlopen)
+    down = urllib.error.HTTPError("https://bot/api/relay/config", 521, "Web Server Is Down", {}, None)
+    answers[:] = [down, urllib.error.URLError("timed out"), b'{"subscription": "x"}']
+    assert rc.call("/api/relay/config") == {"subscription": "x"} and not answers  # Cloudflare failed twice
+    answers[:] = [down, down, down]
+    with pytest.raises(urllib.error.HTTPError):
+        rc.call("/api/relay/config")
+    wrong = urllib.error.HTTPError("https://bot/api/relay/config", 404, "Not Found", {}, None)
+    answers[:] = [wrong, b"{}"]
+    with pytest.raises(urllib.error.HTTPError):
+        rc.call("/api/relay/config")  # a wrong secret: not tried again
+    assert answers == [b"{}"]

@@ -6,6 +6,7 @@
 #   bash install.sh webapp        set up the Mini App (the customer page behind the bot's Open button)
 #   bash install.sh usdt          set up USDT (TRC20) payments: your wallet address and an optional TronGrid key
 #   bash install.sh relay         health reports from an Iranian relay server: prints the command to run there
+#   bash install.sh relay new     the same with a new secret: the old one stops working, set the relay up again
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -204,6 +205,20 @@ port_in_use() {
     ss -ltnH "( sport = :$1 )" 2>/dev/null | grep -q .
 }
 
+# wait_for_webapp PORT: wait for the bot's Mini App web server to answer on PORT, or stop with its log
+wait_for_webapp() {
+    local _
+    for _ in 1 2 3 4 5; do
+        if curl -sk --max-time 5 "https://127.0.0.1:$1/healthz" | grep -q ok; then
+            return 0
+        fi
+        sleep 2
+    done
+    red "the Mini App web server does not answer on port $1. Last log lines:"
+    journalctl -u "$SERVICE" -n 30 --no-pager | grep -iE 'mini app|error|port' || true
+    exit 1
+}
+
 setup_webapp() {
     [[ -f $ENV_FILE ]] || die "install the bot first: bash install.sh"
     command -v openssl >/dev/null || die "openssl is missing: apt-get install -y openssl"
@@ -258,18 +273,7 @@ setup_webapp() {
     green "saved the Mini App settings in $ENV_FILE"
 
     restart_and_check
-    local tries
-    for tries in 1 2 3 4 5; do
-        if curl -sk --max-time 5 "https://127.0.0.1:$port/healthz" | grep -q ok; then
-            break
-        fi
-        if ((tries == 5)); then
-            red "the Mini App web server does not answer on port $port. Last log lines:"
-            journalctl -u "$SERVICE" -n 30 --no-pager | grep -iE 'mini app|error|port' || true
-            exit 1
-        fi
-        sleep 2
-    done
+    wait_for_webapp "$port"
     green "the Mini App web server is running on port $port."
     cat <<EOF
 
@@ -323,19 +327,38 @@ setup_usdt() {
     green "last step: send the bot the price of 1 USDT in Toman, e.g. /usdtrate 105000"
 }
 
+# setup_relay [new]: print the command that sets up the relay's health check ("new": with a new secret)
 setup_relay() {
     [[ -f $ENV_FILE ]] || die "install the bot first: bash install.sh"
-    local url secret
+    local url secret port name code tmp
     url=$(env_value WEBAPP_URL)
     [[ -n $url ]] || die "the relay reports to the Mini App web server: set it up first with bash install.sh webapp"
     secret=$(env_value RELAY_SECRET)
-    if [[ -z $secret ]]; then
+    if [[ -z $secret || ${1:-} == new ]]; then
         command -v openssl >/dev/null || die "openssl is missing: apt-get install -y openssl"
         secret=$(openssl rand -hex 24)
         set_env RELAY_SECRET "$secret"
         green "saved a new RELAY_SECRET in $ENV_FILE"
         restart_and_check
     fi
+
+    # Ask for what the relay's setup downloads, here and without Cloudflare in between, so that a
+    # problem on this server shows up now and not on the relay.
+    port=$(env_value WEBAPP_PORT)
+    port=${port:-2087}
+    wait_for_webapp "$port"
+    tmp=$(mktemp)
+    for name in e2e_check.py relay_check.py xray; do
+        code=$(curl -sk --max-time 120 -o "$tmp" -w '%{http_code}' -H "X-Relay-Secret: $secret" \
+            "https://127.0.0.1:$port/api/relay/files/$name" || true)
+        if [[ $code != 200 ]]; then
+            red "the bot does not hand out $name (HTTP $code): $(head -c 300 "$tmp")"
+            rm -f "$tmp"
+            exit 1
+        fi
+    done
+    rm -f "$tmp"
+    green "the bot hands out the check and xray."
     echo
     green "run this on the Iranian relay server, as root:"
     echo "curl -fsS -H 'X-Relay-Secret: $secret' ${url%/}/api/relay/setup | bash"
@@ -411,10 +434,10 @@ main() {
         setup_usdt
         ;;
     relay)
-        setup_relay
+        setup_relay "${2:-}"
         ;;
     *)
-        die "usage: bash install.sh [install|update|reconfigure|webapp|usdt|relay]"
+        die "usage: bash install.sh [install|update|reconfigure|webapp|usdt|relay [new]]"
         ;;
     esac
 }

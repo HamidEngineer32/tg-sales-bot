@@ -15,6 +15,7 @@ import hmac
 import html
 import json
 import logging
+import os
 import shlex
 import sqlite3
 import ssl
@@ -62,14 +63,36 @@ set -euo pipefail
 BOT_URL=@BOT_URL@
 SECRET=@SECRET@
 DIR=/opt/zyron-relay
-fetch() { curl -fsS --retry 3 -H "X-Relay-Secret: $SECRET" -o "$2" "$BOT_URL/api/relay/files/$1"; }
+XRAY_RELEASE=https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+
+# fetch NAME FILE: download one of the bot's files, trying a few times (Cloudflare can fail now and then)
+fetch() {
+    local try
+    for try in 1 2 3 4 5; do
+        if curl -fsS --connect-timeout 20 --max-time 600 -H "X-Relay-Secret: $SECRET" -o "$2" "$BOT_URL/api/relay/files/$1"; then
+            return 0
+        fi
+        echo "could not download $1 from the bot (try $try of 5)" >&2
+        if ((try < 5)); then sleep 5; fi
+    done
+    return 1
+}
 
 command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
 mkdir -p "$DIR"
-echo "downloading xray and the check from the bot..."
-fetch xray "$DIR/xray.new" && chmod 755 "$DIR/xray.new" && mv -f "$DIR/xray.new" "$DIR/xray"
+echo "downloading the check from the bot..."
 fetch e2e_check.py "$DIR/e2e_check.py"
 fetch relay_check.py "$DIR/relay_check.py"
+echo "downloading xray from the bot (about 30 MB)..."
+if ! fetch xray "$DIR/xray.new"; then
+    echo "downloading xray from its GitHub release instead..."
+    curl -fsSL --connect-timeout 20 --max-time 600 -o "$DIR/xray.zip" "$XRAY_RELEASE"
+    python3 -m zipfile -e "$DIR/xray.zip" "$DIR/xray-zip"
+    mv -f "$DIR/xray-zip/xray" "$DIR/xray.new"
+    rm -rf "$DIR/xray.zip" "$DIR/xray-zip"
+fi
+chmod 755 "$DIR/xray.new"
+mv -f "$DIR/xray.new" "$DIR/xray"
 version=$("$DIR/xray" version)  # not piped into head: with pipefail, xray could die of SIGPIPE
 echo "${version%%$'\n'*}"
 (umask 077 && printf 'BOT_URL=%s\nRELAY_SECRET=%s\nXRAY=%s\n' "$BOT_URL" "$SECRET" "$DIR/xray" > /etc/zyron-relay.env)
@@ -401,8 +424,10 @@ class MiniApp:
             raise web.HTTPNotFound()
         name = request.match_info["name"]
         path = XRAY_BINARY if name == "xray" else TOOLS_DIR / name if name in RELAY_FILES else None
-        if path is None or not path.is_file():
+        if path is None:
             raise web.HTTPNotFound()
+        if not (os.access(path, os.R_OK) and path.is_file()):  # os.access first: it never raises
+            return _json({"error": f"{path} is missing, or the bot cannot read it"}, 503)
         return web.FileResponse(path, headers={"Cache-Control": "no-store", "Content-Type": "application/octet-stream"})
 
     # ---- API ---------------------------------------------------------------

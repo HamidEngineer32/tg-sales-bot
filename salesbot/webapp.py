@@ -70,7 +70,8 @@ echo "downloading xray and the check from the bot..."
 fetch xray "$DIR/xray.new" && chmod 755 "$DIR/xray.new" && mv -f "$DIR/xray.new" "$DIR/xray"
 fetch e2e_check.py "$DIR/e2e_check.py"
 fetch relay_check.py "$DIR/relay_check.py"
-"$DIR/xray" version | head -n 1
+version=$("$DIR/xray" version)  # not piped into head: with pipefail, xray could die of SIGPIPE
+echo "${version%%$'\n'*}"
 (umask 077 && printf 'BOT_URL=%s\nRELAY_SECRET=%s\nXRAY=%s\n' "$BOT_URL" "$SECRET" "$DIR/xray" > /etc/zyron-relay.env)
 
 cat > /etc/systemd/system/zyron-relay-check.service <<EOF

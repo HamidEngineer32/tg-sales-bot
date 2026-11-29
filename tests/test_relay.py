@@ -3,6 +3,7 @@
 import asyncio
 import importlib.util
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -88,6 +89,8 @@ def test_endpoints_need_the_secret_and_make_the_monitoring_client(tmp_path, monk
                 assert setup.status == 200 and setup.headers["Cache-Control"] == "no-store"
                 assert "BOT_URL=https://app.example.com\n" in script and f"SECRET={SECRET}\n" in script
                 assert "zyron-relay-check.timer" in script and "/api/relay/files/$1" in script and "fetch xray" in script
+                assert "| head" not in script  # with pipefail, what writes into head can die of SIGPIPE
+                assert subprocess.run(["bash", "-n"], input=script, text=True).returncode == 0
 
                 for name in ("relay_check.py", "e2e_check.py"):
                     response = await client.get(f"/api/relay/files/{name}", headers=relay())

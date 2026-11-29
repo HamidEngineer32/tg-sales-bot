@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import html
+import json
 import logging
 import re
 import sqlite3
@@ -38,6 +39,7 @@ from . import texts as T
 from .config import Config
 from .db import DB
 from .logic import USDT_MINUTES, USDT_RATE_KEY, USDT_WATCH_HOURS, Shop, ShopError, apply_discount, reminder_reason
+from .monitor import Endpoint, Monitor, MonitorError, Watcher, parse_target
 from .panel import Panel, PanelError
 from .tron import Transfer, Tron, TronError, usdt_for_toman
 from .utils import en_digits, fa, qr_png
@@ -67,6 +69,13 @@ CLOCK_SLACK_MS = 60_000  # a transfer can't pay an order whose amount was given 
 # Order states a found USDT payment still delivers from (approved and processing are handled already)
 USDT_PAYABLE = ("draft", "awaiting_receipt", "pending", "expired", "cancelled", "rejected")
 USDT_RATE_MIN, USDT_RATE_MAX = 1_000, 100_000_000
+
+# Server checks from Iran: a failed check is repeated after MONITOR_RECHECK seconds to confirm it, and the
+# admins hear when check-host itself has failed for MONITOR_ALERT_AFTER seconds.
+MONITOR_RECHECK = 180
+MONITOR_ALERT_AFTER = 3600
+MONITOR_SEEN_KEY = "monitor_seen_up"  # settings: servers that answered at least once
+MONITOR_TARGETS_KEY = "monitor_targets"  # settings: the last server list read from a subscription
 
 
 def parse_plan_value(field: str, raw: str) -> float | int | str | None:
@@ -108,6 +117,11 @@ class SalesBot:
         self.tron = Tron(cfg.trongrid_api_key) if cfg.usdt_wallet else None
         self._usdt_failing_since: int | None = None
         self._usdt_alerted = False
+        self.monitor = Monitor() if cfg.monitor_minutes else None
+        self.watcher = Watcher(set(self._setting_json(MONITOR_SEEN_KEY) or []))
+        self._monitor_failing_since: float | None = None
+        self._monitor_alerted = False
+        self._servers_running = False
 
     # ---- setup -------------------------------------------------------------
     def build(self) -> Application:
@@ -138,6 +152,7 @@ class SalesBot:
             "pending": self.cmd_pending,
             "user": self.cmd_user,
             "give": self.cmd_give,
+            "servers": self.cmd_servers,
         }
         for name, handler in staff_commands.items():
             app.add_handler(CommandHandler(name, self._staff_only(handler), filters=private))
@@ -175,6 +190,8 @@ class SalesBot:
         self._tasks.append(asyncio.create_task(self._reminder_loop(app)))
         if self.cfg.backup_hours > 0:
             self._tasks.append(asyncio.create_task(self._backup_loop(app)))
+        if self.monitor is not None:
+            self._tasks.append(asyncio.create_task(self._monitor_loop(app)))
         if self.tron is not None:
             self._tasks.append(asyncio.create_task(self._usdt_loop(app)))
             if self.shop.usdt_rate() <= 0:
@@ -236,6 +253,8 @@ class SalesBot:
             await self.miniapp.stop()
         if self.tron is not None:
             await self.tron.close()
+        if self.monitor is not None:
+            await self.monitor.close()
         await self.panel.close()
 
     async def on_error(self, update: object, context: Ctx) -> None:
@@ -550,6 +569,8 @@ class SalesBot:
                 await self._cb_staff(update, context, action, rest)
             elif action in PLAN_ACTIONS and self.cfg.is_admin(user_id):
                 await self._cb_plan(update, context, action, rest)
+            elif action == "srv" and self.cfg.is_staff(user_id):
+                await self._cb_servers(update, context)
             elif action == "bc" and self.cfg.is_admin(user_id):
                 await self._cb_broadcast(update, context, rest)
             else:
@@ -1219,6 +1240,21 @@ class SalesBot:
             return False
         return True
 
+    async def _tell_staff(self, bot: Bot, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+        """Admins and reviewers: things to act on, like a payment to sort out or a blocked server."""
+        for chat_id in sorted(self.cfg.admin_ids | self.cfg.reviewer_ids):
+            try:
+                await bot.send_message(chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
+            except TelegramError as exc:
+                log.info("could not message staff member %s: %s", chat_id, exc)
+
+    def _setting_json(self, key: str) -> object:
+        row = self.db.get_setting(key)
+        try:
+            return json.loads(row["value"]) if row is not None else None
+        except ValueError:
+            return None
+
     async def _tell_admins(self, bot: Bot, text: str, actor_id: int) -> None:
         for admin in sorted(self.cfg.admin_ids - {actor_id}):
             try:
@@ -1606,13 +1642,7 @@ class SalesBot:
         candidates = [(o, self.db.get_user(o["tg_id"])) for o in open_orders[:3]]
         text = T.usdt_unmatched(transfer.amount, transfer.sender, transfer.paid_at, transfer.tx_id, candidates)
         rows = [[(T.usdt_assign_button(o["id"]), f"utx:{transfer_id}:{o['id']}")] for o, _ in candidates]
-        for chat_id in sorted(self.cfg.admin_ids | self.cfg.reviewer_ids):
-            try:
-                await bot.send_message(
-                    chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=inline(rows) if rows else None
-                )
-            except TelegramError as exc:
-                log.info("could not tell %s about an unmatched USDT transfer: %s", chat_id, exc)
+        await self._tell_staff(bot, text, inline(rows) if rows else None)
 
     async def _cb_usdt_assign(self, update: Update, context: Ctx, transfer_id: int, order_id: int) -> None:
         """A staff member says an unmatched transfer paid this order (e.g. the exchange took its fee from it)."""
@@ -1658,3 +1688,121 @@ class SalesBot:
             await self._tell_admins(bot, T.USDT_BACK, actor_id=0)
         self._usdt_failing_since = None
         self._usdt_alerted = False
+
+    # ---- server checks from Iran -------------------------------------------
+    async def _monitor_endpoints(self) -> list[Endpoint]:
+        """The servers to check: MONITOR_TARGETS, or the ones in a customer's subscription (the last list
+        that could be read, if none can be now)."""
+        if self.cfg.monitor_targets:
+            return [Endpoint(*parse_target(target), name=target) for target in self.cfg.monitor_targets]
+        for service in self.db.recent_services(3):
+            try:
+                endpoints = await self.monitor.endpoints(self.shop.sub_link(service), drop=service["email"])
+            except MonitorError as exc:
+                log.info("server check: could not read the subscription of %s: %s", service["email"], exc)
+                continue
+            if endpoints:
+                saved = [[e.host, e.port, e.name] for e in endpoints]
+                if self._setting_json(MONITOR_TARGETS_KEY) != saved:
+                    self.db.set_setting(MONITOR_TARGETS_KEY, json.dumps(saved))
+                return endpoints
+        try:
+            return [Endpoint(str(h), int(p), str(n)) for h, p, n in self._setting_json(MONITOR_TARGETS_KEY) or []]
+        except (TypeError, ValueError):
+            return []
+
+    async def _monitor_loop(self, app: Application) -> None:
+        await asyncio.sleep(90)
+        while True:
+            try:
+                delay = await self._run_monitor(app.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("server check failed")
+                delay = self.cfg.monitor_minutes * 60
+            await asyncio.sleep(delay)
+
+    async def _run_monitor(self, bot: Bot) -> int:
+        """One round of server checks; tells the staff what changed. Returns the seconds until the next."""
+        interval = self.cfg.monitor_minutes * 60
+        endpoints = await self._monitor_endpoints()
+        if not endpoints:
+            return interval
+        now = time.time()
+        try:
+            result = await self.monitor.check(endpoints)
+            if all(p.state == "unknown" for p in result.probes):
+                raise MonitorError(result.probes[0].error or "no check-host node answered")
+        except MonitorError as exc:
+            await self._monitor_trouble(bot, str(exc), now)
+            return interval
+        await self._monitor_recovered(bot)
+        keys = {e.target for e in endpoints}
+        self.watcher.keep_only(keys)
+        seen = set(self.watcher.seen_up)
+        went_bad, recovered = self.watcher.update(result.probes, now)
+        self.watcher.seen_up &= keys
+        if self.watcher.seen_up != seen:
+            self.db.set_setting(MONITOR_SEEN_KEY, json.dumps(sorted(self.watcher.seen_up)))
+        if went_bad:
+            await self._tell_staff(bot, T.servers_down(went_bad), inline([[(T.BTN_RECHECK, "srv:check")]]))
+        if recovered:
+            await self._tell_staff(bot, T.servers_back(recovered))
+        return MONITOR_RECHECK if self.watcher.needs_recheck() else interval
+
+    async def _monitor_trouble(self, bot: Bot, error: str, now: float) -> None:
+        log.warning("server check failed: %s", error)
+        if self._monitor_failing_since is None:
+            self._monitor_failing_since = now
+        if not self._monitor_alerted and now - self._monitor_failing_since >= MONITOR_ALERT_AFTER:
+            self._monitor_alerted = True
+            await self._tell_admins(bot, T.monitor_trouble(error), actor_id=0)
+
+    async def _monitor_recovered(self, bot: Bot) -> None:
+        if self._monitor_alerted:
+            await self._tell_admins(bot, T.MONITOR_BACK, actor_id=0)
+        self._monitor_failing_since = None
+        self._monitor_alerted = False
+
+    async def cmd_servers(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if self.monitor is None:
+            await message.reply_text(T.MONITOR_OFF)
+            return
+        if self._servers_running:
+            await message.reply_text(T.MONITOR_BUSY)
+            return
+        self._servers_running = True
+        waiting = await message.reply_text(T.MONITOR_CHECKING)
+        context.application.create_task(self._servers_report(context.bot, waiting))
+
+    async def _cb_servers(self, update: Update, context: Ctx) -> None:
+        query = update.callback_query
+        if self.monitor is None or self._servers_running:
+            await query.answer(T.MONITOR_OFF if self.monitor is None else T.MONITOR_BUSY, show_alert=True)
+            return
+        self._servers_running = True
+        await query.answer()
+        waiting = await query.message.reply_text(T.MONITOR_CHECKING)
+        context.application.create_task(self._servers_report(context.bot, waiting))
+
+    async def _servers_report(self, bot: Bot, waiting: Message) -> None:
+        """/servers: check now (in the background, it takes a while) and replace the waiting message."""
+        try:
+            endpoints = await self._monitor_endpoints()
+            if not endpoints:
+                text = T.MONITOR_NO_TARGETS
+            else:
+                try:
+                    result = await self.monitor.check(endpoints)
+                    text = T.servers_report(result.probes, result.iran_cities, self.watcher.seen_up)
+                except MonitorError as exc:
+                    text = T.monitor_trouble(str(exc))
+        finally:
+            self._servers_running = False
+        markup = inline([[(T.BTN_RECHECK, "srv:check")]])
+        try:
+            await waiting.edit_text(text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
+        except TelegramError:
+            await bot.send_message(waiting.chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)

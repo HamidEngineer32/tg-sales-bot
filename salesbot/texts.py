@@ -6,6 +6,7 @@ import html
 import sqlite3
 
 from .logic import ServiceStatus
+from .monitor import Probe
 from .tron import tronscan_link, usdt_text
 from .utils import clock, fa, fmt_bytes, fmt_gb, jalali_date, toman
 
@@ -63,7 +64,8 @@ GUIDE = (
 ADMIN_HELP = (
     "⚙️ <b>پنل مدیریت</b>\n\n"
     "/stats  آمار فروش و کاربرها\n"
-    "/pending  رسیدهای در انتظار تأیید\n\n"
+    "/pending  رسیدهای در انتظار تأیید\n"
+    "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n\n"
     "/plans  لیست پلن‌ها\n"
     "/addplan  عنوان | حجم (گیگ) | مدت (روز) | قیمت (تومان)\n"
     "مثال: <code>/addplan یک‌ماهه ۵۰ گیگ | 50 | 30 | 150000</code>\n"
@@ -90,6 +92,7 @@ REVIEWER_HELP = (
     "⚙️ <b>بررسی رسیدها و اشتراک دستی</b>\n\n"
     "رسید هر خرید با دکمه‌ی «تأیید» و «رد» برات میاد.\n\n"
     "/pending  رسیدهای در انتظار تأیید\n"
+    "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
     "/user  آیدی عددی یا @یوزرنیم: اشتراک‌ها و سفارش‌های یه کاربر، با تمدید دستی\n"
     "/give  آیدی: ساخت اشتراک دستی با یکی از پلن‌ها\n"
     "/give  آیدی حجم روز: اشتراک دستی با حجم (گیگ) و مدت (روز) دلخواه\n"
@@ -560,6 +563,7 @@ USER_COMMANDS = [
 REVIEWER_COMMANDS = [
     ("admin", "راهنمای بررسی رسیدها"),
     ("pending", "رسیدهای در انتظار تأیید"),
+    ("servers", "وضعیت سرورها از داخل ایران"),
     ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
     ("give", "ساخت اشتراک دستی"),
 ]
@@ -567,6 +571,7 @@ ADMIN_COMMANDS = [
     ("admin", "راهنمای مدیریت"),
     ("stats", "آمار فروش"),
     ("pending", "رسیدهای در انتظار تأیید"),
+    ("servers", "وضعیت سرورها از داخل ایران"),
     ("plans", "پلن‌ها و ویرایششون"),
     ("editplan", "ویرایش پلن"),
     ("addplan", "ساختن پلن"),
@@ -771,3 +776,96 @@ def usdt_rate_info(
         )
     lines.append("نرخ تازه: <code>/usdtrate عدد</code> | خاموش کردن: <code>/usdtrate 0</code>")
     return "\n".join(lines)
+
+
+# ---- server checks from Iran -------------------------------------------------------------------
+MONITOR_OFF = "بررسی سرورها خاموشه. برای روشن کردن، توی .env بذار MONITOR_MINUTES=10 و ربات رو ری‌استارت کن."
+MONITOR_NO_TARGETS = (
+    "هنوز سروری برای بررسی پیدا نشد. ربات آدرس سرورها رو از سابسکریپشن یه اشتراک فعال می‌خونه؛ "
+    "اگه هنوز اشتراکی نیست، آدرس‌ها رو توی MONITOR_TARGETS بذار (مثلاً 1.2.3.4:443)."
+)
+MONITOR_CHECKING = "⏳ دارم سرورها رو از داخل ایران چک می‌کنم. حدود نیم دقیقه طول می‌کشه…"
+MONITOR_BUSY = "یه بررسی همین الان در جریانه، چند لحظه صبر کن."
+MONITOR_BACK = "✅ بررسی سرورها از داخل ایران دوباره کار می‌کنه."
+BTN_RECHECK = "🔄 دوباره چک کن"
+_STATE_ICON = {"up": "🟢", "partial": "🟡", "blocked": "🔴", "down": "⚫️", "unknown": "⚪️"}
+
+
+def _state_text(probe: Probe, seen_up: bool) -> str:
+    state = probe.state
+    if state == "up":
+        return "از ایران وصل می‌شه"
+    if state == "partial":
+        return "از بعضی شهرهای ایران وصل نمی‌شه: " + "، ".join(probe.iran_failed)
+    if state == "blocked":
+        return "از ایران وصل نمی‌شه ولی از خارج وصل می‌شه، یعنی احتمالاً فیلتر شده"
+    if state == "down" and not seen_up:
+        return "تا حالا از هیچ جا جواب نداده؛ اگه این یه سرور واقعیه، روشن بودنش رو چک کن"
+    if state == "down":
+        return "از هیچ جا وصل نمی‌شه، یعنی سرور یا Xray خاموشه یا پورتش بسته‌ست"
+    return "از check-host جوابی نیومد" + (f": {probe.error}" if probe.error else "")
+
+
+def _probe_lines(probe: Probe, seen_up: bool = True) -> list[str]:
+    endpoint = probe.endpoint
+    lines = [f"{_STATE_ICON[probe.state]} <b>{html.escape(endpoint.name)}</b> <code>{html.escape(endpoint.target)}</code>"]
+    if probe.state != "unknown":
+        lines.append(
+            f"   ایران {fa(probe.iran_ok)} از {fa(probe.iran_total)} | خارج {fa(probe.abroad_ok)} از {fa(probe.abroad_total)}"
+        )
+    lines.append("   " + html.escape(_state_text(probe, seen_up)))
+    return lines
+
+
+def servers_report(probes: list[Probe], iran_cities: list[str], seen_up: set[str]) -> str:
+    lines = ["📡 <b>وضعیت سرورها از داخل ایران</b>", ""]
+    for probe in probes:
+        lines += _probe_lines(probe, probe.endpoint.target in seen_up)
+    lines += [
+        "",
+        f"نودهای ایران (check-host): {html.escape('، '.join(iran_cities))}",
+        "این نودها توی دیتاسنترن. اختلالی که فقط روی یه اپراتور باشه، یا اتصال رو باز بذاره و فقط کندش کنه، اینجا دیده نمی‌شه.",
+    ]
+    return "\n".join(lines)
+
+
+def servers_down(probes: list[Probe]) -> str:
+    lines = ["🚨 <b>مشکل دسترسی به سرور</b>", ""]
+    for probe in probes:
+        lines += _probe_lines(probe)
+        if probe.report:
+            lines.append(f'   <a href="{html.escape(probe.report)}">جزئیات در check-host</a>')
+    states = {probe.state for probe in probes}
+    lines.append("")
+    if states & {"blocked", "partial"}:
+        lines.append(
+            "اگه همه‌ی پورت‌های یه آی‌پی از ایران بسته شدن، خود آی‌پی فیلتر شده: از شرکت سرور آی‌پی جدید بگیر "
+            "و آدرس رو توی پنل و Cloudflare عوض کن. تا اون موقع مشتری‌ها می‌تونن از کانفیگ‌های سرور دیگه استفاده کنن."
+        )
+    if "down" in states:
+        lines.append("برای سروری که از هیچ جا وصل نمی‌شه، روشن بودن سرور، Xray (با x-ui status) و فایروال رو چک کن.")
+    return "\n".join(lines)
+
+
+def _duration(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    return f"{fa(minutes)} دقیقه" if minutes < 90 else f"{fa(round(minutes / 60))} ساعت"
+
+
+def servers_back(items: list[tuple[Probe, float]]) -> str:
+    lines = ["✅ <b>دوباره از ایران وصل می‌شه</b>", ""]
+    for probe, seconds in items:
+        endpoint = probe.endpoint
+        lines.append(
+            f"🟢 <b>{html.escape(endpoint.name)}</b> <code>{html.escape(endpoint.target)}</code> "
+            f"(بعد از حدود {_duration(seconds)})"
+        )
+    return "\n".join(lines)
+
+
+def monitor_trouble(error: str) -> str:
+    return (
+        "⚠️ <b>بررسی سرورها از داخل ایران الان کار نمی‌کنه</b>\n"
+        f"<code>{html.escape(error)}</code>\n\n"
+        "تا وقتی درست بشه، اگه سروری فیلتر بشه ربات خبرت نمی‌کنه. معمولاً مشکل از خود check-host هست و خودش درست می‌شه."
+    )

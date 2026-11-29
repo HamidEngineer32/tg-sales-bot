@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from .monitor import parse_target
 from .tron import is_tron_address
 
 
@@ -61,6 +62,9 @@ class Config:
     # USDT (TRC20) payments, matched on the chain by their exact amount. Off while usdt_wallet is empty.
     usdt_wallet: str = ""  # the shop's TRON address customers pay to (public address only)
     trongrid_api_key: str = ""  # optional TronGrid key, for higher request limits
+    # Check every this many minutes whether the servers can be reached from Iran (check-host.net). 0 = off.
+    monitor_minutes: int = 10
+    monitor_targets: tuple[str, ...] = ()  # host:port to check instead of the servers in the subscription
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -107,6 +111,13 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     if usdt_wallet and not is_tron_address(usdt_wallet):
         raise ConfigError("USDT_WALLET is not a valid TRON (TRC20) address; copy it again from your wallet")
 
+    targets = tuple(t.strip() for t in get("MONITOR_TARGETS", "").split(",") if t.strip())
+    for target in targets:
+        try:
+            parse_target(target)
+        except ValueError as exc:
+            raise ConfigError(f"MONITOR_TARGETS: {exc} (write host:port, separated by commas)") from exc
+
     try:
         if not 0 <= int(get("IP_LIMIT", "0")) <= 100:
             raise ConfigError("IP_LIMIT must be between 0 (no limit) and 100")
@@ -115,6 +126,9 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         if not 1 <= int(get("RENEW_DISCOUNT_DAYS", "7")) <= 365:
             raise ConfigError("RENEW_DISCOUNT_DAYS must be between 1 and 365")
         webapp_port = int(get("WEBAPP_PORT", "0"))
+        monitor_minutes = int(get("MONITOR_MINUTES", "10"))
+        if monitor_minutes != 0 and not 5 <= monitor_minutes <= 1440:
+            raise ConfigError("MONITOR_MINUTES must be between 5 and 1440 (0 = off)")
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
     if not 0 <= webapp_port <= 65535:
@@ -156,6 +170,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             webapp_key=webapp_key,
             usdt_wallet=usdt_wallet,
             trongrid_api_key=get("TRONGRID_API_KEY", ""),
+            monitor_minutes=monitor_minutes,
+            monitor_targets=targets,
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

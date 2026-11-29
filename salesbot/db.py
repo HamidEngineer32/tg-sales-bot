@@ -393,6 +393,10 @@ class DB:
     def user_services(self, tg_id: int) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM services WHERE tg_id = ? AND active = 1 ORDER BY id", (tg_id,))
 
+    def recent_services(self, limit: int) -> list[sqlite3.Row]:
+        """The newest active subscriptions, paid ones first."""
+        return self._all("SELECT * FROM services WHERE active = 1 ORDER BY is_trial, id DESC LIMIT ?", (limit,))
+
     def active_services(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM services WHERE active = 1 ORDER BY id")
 

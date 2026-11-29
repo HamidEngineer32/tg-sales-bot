@@ -1,6 +1,6 @@
 # ربات فروش اشتراک برای پنل 3x-ui
 
-A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-card payments with admin approval, USDT (TRC20) payments recognised on the chain and delivered automatically, automatic client creation, renewals, free trials, discount codes, referrals, forced channel membership, renewal reminders, broadcasts, daily backups, and an optional Telegram Mini App (the bot's Open button) where customers see their subscriptions. The rest of this README is in Persian.
+A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-card payments with admin approval, USDT (TRC20) payments recognised on the chain and delivered automatically, automatic client creation, renewals, free trials, discount codes, referrals, forced channel membership, renewal reminders, broadcasts, daily backups, alerts when a server can't be reached from Iran, and an optional Telegram Mini App (the bot's Open button) where customers see their subscriptions. The rest of this README is in Persian.
 
 این ربات تلگرام فروش اشتراک VPN رو خودکار می‌کنه. پلن‌ها رو نشون می‌ده، پرداخت کارت به کارت رو با تأیید مدیر می‌گیره، کاربر رو خودش توی پنل 3x-ui (نسخه‌ی ۳) می‌سازه و لینک سابسکریپشن و QR کد رو برای مشتری می‌فرسته.
 
@@ -23,6 +23,7 @@ A Telegram bot that sells subscriptions from a 3x-ui v3 panel: plans, card-to-ca
 - ساختن و تمدید دستی اشتراک (برای پرداخت نقدی یا هدیه)، که به بقیه‌ی مدیرها هم خبر داده می‌شه
 - نقش «بررسی‌کننده» برای همکار: فقط رسیدها و اشتراک دستی، بدون آمار و بکاپ و پیام همگانی
 - محدودیت تعداد دستگاه همزمان برای هر اشتراک (با IP Limit پنل)
+- هشدار خودکار وقتی یه سرور از داخل ایران در دسترس نیست (فیلتر یا خاموش شده)
 - عضویت اجباری در کانال
 - بکاپ روزانه‌ی دیتابیس ربات
 
@@ -116,6 +117,7 @@ cd /opt/salesbot && bash install.sh
 | `/admin` | لیست همین دستورها |
 | `/stats` | آمار کاربرها و فروش |
 | `/pending` | رسیدهایی که هنوز تأیید یا رد نشدن |
+| `/servers` | همین الان چک می‌کنه سرورها از داخل ایران در دسترسن یا نه |
 | `/plans` | لیست پلن‌ها |
 | `/addplan عنوان \| حجم \| روز \| قیمت` | ساختن پلن. حجم به گیگ، قیمت به تومان. |
 | `/delplan شماره` | غیرفعال کردن پلن |
@@ -140,7 +142,8 @@ cd /opt/salesbot && bash install.sh
 اگه کسی قراره رسیدها رو چک کنه، به‌جای مدیر کامل، «بررسی‌کننده» بذارش. بررسی‌کننده:
 
 - رسید هر خرید رو با دکمه‌های «تأیید» و «رد» می‌گیره
-- دستورهای `/pending`، `/user` و `/give` رو داره، و از دکمه‌های `/user` می‌تونه اشتراک رو دستی تمدید کنه
+- دستورهای `/pending`، `/user`، `/give` و `/servers` رو داره، و از دکمه‌های `/user` می‌تونه اشتراک رو دستی تمدید کنه
+- هشدارهای فیلتر شدن سرور و واریزهای تتری که با سفارشی جور نشدن هم براش میاد
 - آمار فروش، بکاپ دیتابیس، پلن‌ها، کدهای تخفیف و پیام همگانی رو **نداره**
 
 هر بار که کسی اشتراک دستی بسازه یا تمدید کنه، به مدیرها خبر داده می‌شه. توی `/stats` هم تعداد اشتراک‌های دستی ۳۰ روز اخیر دیده می‌شه. وقتی یکی رسید رو تأیید یا رد کنه، نسخه‌ی بقیه هم علامت می‌خوره تا کسی دوباره بررسیش نکنه.
@@ -222,6 +225,21 @@ sed -i '/^RENEW_DISCOUNT=/d;/^RENEW_DISCOUNT_DAYS=/d' /opt/salesbot/.env && prin
 - کارمزد انتقال با مشتریه. برای پلن‌های ارزون، کارمزد برداشت تتر از صرافی ممکنه از خود مبلغ بیشتر بشه؛ این روش بیشتر به درد کسایی می‌خوره که تتر توی کیف پول خودشون دارن، یا مشتری‌های خارج از ایران.
 - برای خاموش کردن، `/usdtrate 0` رو بزن. دکمه‌ی تتر فوراً برداشته می‌شه.
 
+## هشدار فیلتر شدن سرور
+
+ربات هر ۱۰ دقیقه آدرس سرورها رو از سابسکریپشن یه مشتری می‌خونه و با سرویس رایگان [check-host.net](https://check-host.net)، از چند نود داخل ایران و دو نود خارج از ایران، به هر پورت وصل می‌شه:
+
+- 🔴 از ایران وصل نمی‌شه ولی از خارج وصل می‌شه: آی‌پی یا پورت احتمالاً فیلتر شده.
+- ⚫️ از هیچ جا وصل نمی‌شه: سرور یا Xray خاموشه، یا پورت بسته‌ست.
+- 🟡 فقط از بعضی شهرهای ایران وصل نمی‌شه.
+
+وقتی یه سرور دو بار پشت سر هم مشکل داشته باشه (بار دوم ۳ دقیقه بعد از اولی چک می‌شه)، برای مدیرها و بررسی‌کننده‌ها پیام میاد. وقتی هم درست شد خبر می‌ده. با `/servers` هر وقت بخوای همون لحظه چک می‌کنی.
+
+- تنظیم خاصی لازم نیست. چون آدرس‌ها از سابسکریپشن خونده می‌شن، بعد از عوض کردن آی‌پی توی پنل، ربات خودش آدرس جدید رو چک می‌کنه.
+- نودهای check-host توی دیتاسنترن. محدودیتی که فقط روی یه اپراتور باشه (مثلاً همراه اول)، یا اتصال رو باز بذاره و فقط کندش کنه، اینجا دیده نمی‌شه. پس این هشدار جای گزارش مشتری‌ها رو نمی‌گیره، ولی آی‌پی‌ای که کامل بسته شده رو زود خبر می‌ده.
+- check-host و صاحب‌های نودهاش آدرس‌هایی که چک می‌شن رو می‌بینن. اگه نمی‌خوای، فاصله‌ی چک کردن رو بیشتر کن (`MONITOR_MINUTES=30`) یا با `MONITOR_MINUTES=0` خاموشش کن.
+- برای چک کردن آدرس‌های مشخص به‌جای سابسکریپشن، توی `.env` بذار: `MONITOR_TARGETS=1.2.3.4:443,5.6.7.8:8443`
+
 ## نگهداری
 
 - **تغییر تنظیمات:** فایل `/opt/salesbot/.env` رو ویرایش کن (مثلاً با `nano /opt/salesbot/.env`) و بعد بزن:
@@ -265,6 +283,7 @@ sed -i '/^RENEW_DISCOUNT=/d;/^RENEW_DISCOUNT_DAYS=/d' /opt/salesbot/.env && prin
 | مشتری می‌گه یهو قطع شد و نیم ساعت وصل نمی‌شه | احتمالاً از تعداد دستگاه مجاز بیشتر وصل شده. با `x-ui banlog` آی‌پی‌های بسته‌شده رو ببین، و با `fail2ban-client set 3x-ipl unbanip IP` آزادش کن. |
 | اپ می‌گه «این صفحه رو از داخل تلگرام باز کن» | صفحه رو با مرورگر باز کردی. باید از دکمه‌ی Open یا دکمه‌ی منوی ربات بازش کنی. |
 | پرداخت تتر خودکار تأیید نمی‌شه | با `journalctl -u salesbot -n 50 --no-pager -g usdt` لاگ رو ببین. اگه نوشته `TronGrid answered HTTP 429` یا `403`، یه کلید رایگان از trongrid.io بگیر و با `bash install.sh usdt` واردش کن. |
+| هشدار فیلتر میاد ولی مشتری‌ها وصلن | با `/servers` دوباره چک کن. اگه فقط نودهای ایران خطا دادن و مشتری‌ها مشکلی ندارن، احتمالاً خود نودهای check-host مشکل دارن. |
 | دکمه‌ی «پرداخت با تتر» نمیاد | هم `USDT_WALLET` باید تنظیم باشه (`bash install.sh usdt`) و هم نرخ (`/usdtrate`). `/usdtrate` تنها، وضعیت هر دو رو می‌گه. |
 
 ## تست‌ها

@@ -145,8 +145,8 @@ configure() {
 
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
-    local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App, USDT
-    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+|USDT_WALLET|TRONGRID_API_KEY)=' "$ENV_FILE" || true)
+    local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App, USDT, checks
+    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+|USDT_WALLET|TRONGRID_API_KEY|MONITOR_MINUTES|MONITOR_TARGETS)=' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF

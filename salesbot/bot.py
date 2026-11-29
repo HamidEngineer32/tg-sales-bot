@@ -42,7 +42,7 @@ from .logic import USDT_MINUTES, USDT_RATE_KEY, USDT_WATCH_HOURS, Shop, ShopErro
 from .monitor import Endpoint, Monitor, MonitorError, Watcher, parse_target
 from .panel import Panel, PanelError
 from .tron import Transfer, Tron, TronError, usdt_for_toman
-from .utils import en_digits, fa, qr_png
+from .utils import en_digits, fa, qr_png, random_id
 from .webapp import MiniApp
 
 log = logging.getLogger(__name__)
@@ -76,6 +76,14 @@ MONITOR_RECHECK = 180
 MONITOR_ALERT_AFTER = 3600
 MONITOR_SEEN_KEY = "monitor_seen_up"  # settings: servers that answered at least once
 MONITOR_TARGETS_KEY = "monitor_targets"  # settings: the last server list read from a subscription
+
+# Health reports from the Iranian relay (tools/relay_check.py): the panel client its checks connect as,
+# what they download through each config, and how often the bot looks for reports that stopped coming.
+RELAY_MONITOR_EMAIL = "relay-monitor"
+RELAY_REPORT_KEY = "relay_last_report"  # settings: the last report, for /tunnels and the watchdog
+RELAY_DOWNLOAD_BYTES = 300_000
+RELAY_MIN_SPEED = 50_000  # bytes per second
+RELAY_WATCH_SECONDS = 300
 
 
 def parse_plan_value(field: str, raw: str) -> float | int | str | None:
@@ -122,6 +130,9 @@ class SalesBot:
         self._monitor_failing_since: float | None = None
         self._monitor_alerted = False
         self._servers_running = False
+        self._relay_paths: dict[str, bool] = {}  # config name -> working, from the relay's last report
+        self._relay_stale_alerted = False
+        self._relay_error_alerted = False
 
     # ---- setup -------------------------------------------------------------
     def build(self) -> Application:
@@ -153,6 +164,7 @@ class SalesBot:
             "user": self.cmd_user,
             "give": self.cmd_give,
             "servers": self.cmd_servers,
+            "tunnels": self.cmd_tunnels,
         }
         for name, handler in staff_commands.items():
             app.add_handler(CommandHandler(name, self._staff_only(handler), filters=private))
@@ -192,6 +204,8 @@ class SalesBot:
             self._tasks.append(asyncio.create_task(self._backup_loop(app)))
         if self.monitor is not None:
             self._tasks.append(asyncio.create_task(self._monitor_loop(app)))
+        if self.cfg.relay_secret:
+            self._tasks.append(asyncio.create_task(self._relay_watch_loop(app)))
         if self.tron is not None:
             self._tasks.append(asyncio.create_task(self._usdt_loop(app)))
             if self.shop.usdt_rate() <= 0:
@@ -1806,3 +1820,98 @@ class SalesBot:
             await waiting.edit_text(text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
         except TelegramError:
             await bot.send_message(waiting.chat_id, text, parse_mode=HTML, disable_web_page_preview=True, reply_markup=markup)
+
+    # ---- Iranian relay health ----------------------------------------------
+    async def relay_config(self) -> dict:
+        """What the relay's check needs (GET /api/relay/config): the monitoring subscription."""
+        return {
+            "subscription": self.cfg.sub_url_prefix + await self._relay_monitor_sub(),
+            "bytes": RELAY_DOWNLOAD_BYTES,
+            "min_speed": RELAY_MIN_SPEED,
+        }
+
+    async def _relay_monitor_sub(self) -> str:
+        """Subscription id of the client the relay's checks connect as. It is made in the panel the first
+        time, on every inbound, without traffic, time or device limits, and made again if deleted."""
+        try:
+            client = await self.panel.get_client(RELAY_MONITOR_EMAIL)
+        except PanelError:
+            client = None  # not there yet; if the panel is down, adding it fails below too
+        if client and client.get("subId"):
+            return str(client["subId"])
+        if not self.cfg.inbound_ids:
+            raise ShopError("INBOUND_IDS is empty")
+        sub_id = random_id(16)
+        await self.panel.add_client(
+            {
+                "email": RELAY_MONITOR_EMAIL,
+                "subId": sub_id,
+                "enable": True,
+                "totalGB": 0,
+                "expiryTime": 0,
+                "limitIp": 0,
+                "comment": "health checks from the Iranian relay",
+            },
+            self.cfg.inbound_ids,
+        )
+        log.info("relay: made the monitoring client %s", RELAY_MONITOR_EMAIL)
+        return sub_id
+
+    async def relay_report(self, bot: Bot, report: dict) -> None:
+        """A report from the relay's check (POST /api/relay/report): tell the staff what broke or came back."""
+        checks = [
+            {"name": str(c.get("name") or "?")[:80], "ok": c.get("ok") is True, "detail": str(c.get("detail") or "")[:300]}
+            for c in (report.get("checks") if isinstance(report.get("checks"), list) else [])
+            if isinstance(c, dict)
+        ]
+        error = str(report.get("error") or "")[:500] or (None if checks else "the monitoring subscription has no configs")
+        saved = {"at": int(time.time()), "checks": checks, "error": error}
+        self.db.set_setting(RELAY_REPORT_KEY, json.dumps(saved, ensure_ascii=False))
+        if self._relay_stale_alerted:
+            self._relay_stale_alerted = False
+            await self._tell_admins(bot, T.RELAY_BACK, actor_id=0)
+        if error:
+            if not self._relay_error_alerted:
+                self._relay_error_alerted = True
+                await self._tell_admins(bot, T.relay_error(error), actor_id=0)
+            return
+        if self._relay_error_alerted:
+            self._relay_error_alerted = False
+            await self._tell_admins(bot, T.RELAY_FIXED, actor_id=0)
+        went_bad = [c for c in checks if not c["ok"] and self._relay_paths.get(c["name"]) is not False]
+        came_back = [c for c in checks if c["ok"] and self._relay_paths.get(c["name"]) is False]
+        self._relay_paths = {c["name"]: c["ok"] for c in checks}
+        if went_bad:
+            await self._tell_staff(bot, T.relay_down(went_bad, [c["name"] for c in checks if c["ok"]]))
+        if came_back:
+            await self._tell_staff(bot, T.relay_back(came_back))
+
+    async def _relay_watch_loop(self, app: Application) -> None:
+        while True:
+            await asyncio.sleep(RELAY_WATCH_SECONDS)
+            try:
+                await self._check_relay_reports(app.bot)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("relay watchdog failed")
+
+    async def _check_relay_reports(self, bot: Bot) -> None:
+        """Tell the admins once when the relay's reports stop coming (it is down, or cut off from Cloudflare)."""
+        last = self._setting_json(RELAY_REPORT_KEY)
+        if not isinstance(last, dict) or self._relay_stale_alerted:
+            return  # never set up, or told already
+        minutes = int((time.time() - int(last.get("at") or 0)) / 60)
+        if minutes > self.cfg.relay_stale_minutes:
+            self._relay_stale_alerted = True
+            await self._tell_admins(bot, T.relay_stale(minutes), actor_id=0)
+
+    async def cmd_tunnels(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        last = self._setting_json(RELAY_REPORT_KEY)
+        if not self.cfg.relay_secret:
+            await message.reply_text(T.RELAY_OFF)
+        elif not isinstance(last, dict):
+            await message.reply_text(T.RELAY_NO_REPORT)
+        else:
+            await message.reply_text(T.relay_status(last, int(time.time())), parse_mode=HTML)

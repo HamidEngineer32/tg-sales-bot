@@ -5,6 +5,7 @@
 #   bash install.sh reconfigure   answer the setup questions again (rewrites .env)
 #   bash install.sh webapp        set up the Mini App (the customer page behind the bot's Open button)
 #   bash install.sh usdt          set up USDT (TRC20) payments: your wallet address and an optional TronGrid key
+#   bash install.sh relay         health reports from an Iranian relay server: prints the command to run there
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -146,7 +147,7 @@ configure() {
     local trial_enabled=true
     [[ $TRIAL_GB == 0 ]] && trial_enabled=false
     local kept_lines=""  # keep the settings these questions don't cover: reviewers, device limit, Mini App, USDT, checks
-    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+|USDT_WALLET|TRONGRID_API_KEY|MONITOR_MINUTES|MONITOR_TARGETS)=' "$ENV_FILE" || true)
+    [[ -f $ENV_FILE ]] && kept_lines=$(grep -E '^(REVIEWER_IDS|IP_LIMIT|RENEW_DISCOUNT|RENEW_DISCOUNT_DAYS|WEBAPP_[A-Z]+|USDT_WALLET|TRONGRID_API_KEY|MONITOR_MINUTES|MONITOR_TARGETS|RELAY_SECRET|RELAY_STALE_MINUTES)=' "$ENV_FILE" || true)
     (
         umask 077
         cat >"$ENV_FILE" <<EOF
@@ -322,6 +323,26 @@ setup_usdt() {
     green "last step: send the bot the price of 1 USDT in Toman, e.g. /usdtrate 105000"
 }
 
+setup_relay() {
+    [[ -f $ENV_FILE ]] || die "install the bot first: bash install.sh"
+    local url secret
+    url=$(env_value WEBAPP_URL)
+    [[ -n $url ]] || die "the relay reports to the Mini App web server: set it up first with bash install.sh webapp"
+    secret=$(env_value RELAY_SECRET)
+    if [[ -z $secret ]]; then
+        command -v openssl >/dev/null || die "openssl is missing: apt-get install -y openssl"
+        secret=$(openssl rand -hex 24)
+        set_env RELAY_SECRET "$secret"
+        green "saved a new RELAY_SECRET in $ENV_FILE"
+        restart_and_check
+    fi
+    echo
+    green "run this on the Iranian relay server, as root:"
+    echo "curl -fsS -H 'X-Relay-Secret: $secret' ${url%/}/api/relay/setup | bash"
+    echo
+    echo "It installs a check that runs every 10 minutes. After the first one, /tunnels in the bot shows the result."
+}
+
 write_service() {
     cat >"/etc/systemd/system/$SERVICE.service" <<EOF
 [Unit]
@@ -389,8 +410,11 @@ main() {
     usdt)
         setup_usdt
         ;;
+    relay)
+        setup_relay
+        ;;
     *)
-        die "usage: bash install.sh [install|update|reconfigure|webapp|usdt]"
+        die "usage: bash install.sh [install|update|reconfigure|webapp|usdt|relay]"
         ;;
     esac
 }

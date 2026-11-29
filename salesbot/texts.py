@@ -65,7 +65,8 @@ ADMIN_HELP = (
     "⚙️ <b>پنل مدیریت</b>\n\n"
     "/stats  آمار فروش و کاربرها\n"
     "/pending  رسیدهای در انتظار تأیید\n"
-    "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n\n"
+    "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
+    "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n\n"
     "/plans  لیست پلن‌ها\n"
     "/addplan  عنوان | حجم (گیگ) | مدت (روز) | قیمت (تومان)\n"
     "مثال: <code>/addplan یک‌ماهه ۵۰ گیگ | 50 | 30 | 150000</code>\n"
@@ -93,6 +94,7 @@ REVIEWER_HELP = (
     "رسید هر خرید با دکمه‌ی «تأیید» و «رد» برات میاد.\n\n"
     "/pending  رسیدهای در انتظار تأیید\n"
     "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
+    "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n"
     "/user  آیدی عددی یا @یوزرنیم: اشتراک‌ها و سفارش‌های یه کاربر، با تمدید دستی\n"
     "/give  آیدی: ساخت اشتراک دستی با یکی از پلن‌ها\n"
     "/give  آیدی حجم روز: اشتراک دستی با حجم (گیگ) و مدت (روز) دلخواه\n"
@@ -564,6 +566,7 @@ REVIEWER_COMMANDS = [
     ("admin", "راهنمای بررسی رسیدها"),
     ("pending", "رسیدهای در انتظار تأیید"),
     ("servers", "وضعیت سرورها از داخل ایران"),
+    ("tunnels", "مسیرهای سرور ایرانی"),
     ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
     ("give", "ساخت اشتراک دستی"),
 ]
@@ -572,6 +575,7 @@ ADMIN_COMMANDS = [
     ("stats", "آمار فروش"),
     ("pending", "رسیدهای در انتظار تأیید"),
     ("servers", "وضعیت سرورها از داخل ایران"),
+    ("tunnels", "مسیرهای سرور ایرانی"),
     ("plans", "پلن‌ها و ویرایششون"),
     ("editplan", "ویرایش پلن"),
     ("addplan", "ساختن پلن"),
@@ -869,3 +873,69 @@ def monitor_trouble(error: str) -> str:
         f"<code>{html.escape(error)}</code>\n\n"
         "تا وقتی درست بشه، اگه سروری فیلتر بشه ربات خبرت نمی‌کنه. معمولاً مشکل از خود check-host هست و خودش درست می‌شه."
     )
+
+
+# ---- Iranian relay health -----------------------------------------------------------------------
+RELAY_OFF = "گزارش سلامت سرور ایرانی خاموشه. برای روشن کردن، روی سرور اصلی بزن: bash install.sh relay"
+RELAY_NO_REPORT = (
+    "هنوز گزارشی از سرور ایرانی نرسیده. دستوری که bash install.sh relay روی سرور اصلی نشون داد، "
+    "روی سرور ایرانی اجرا شده؟"
+)
+RELAY_BACK = "✅ گزارش‌های سرور ایرانی دوباره می‌رسن."
+RELAY_FIXED = "✅ بررسی خودکار سرور ایرانی دوباره درست کار می‌کنه."
+
+
+def relay_down(checks: list[dict], working: list[str]) -> str:
+    lines = ["🚨 <b>یه مسیر از سرور ایرانی کار نمی‌کنه</b>", ""]
+    for check in checks:
+        lines += [f"❌ <b>{html.escape(check['name'])}</b>", f"<code>{html.escape(check['detail'])}</code>"]
+    lines.append("")
+    if working:
+        names = "، ".join(f"<b>{html.escape(name)}</b>" for name in working)
+        lines.append(f"مسیرهای سالم: {names}. مشتری‌ها می‌تونن از این‌ها وصل بشن.")
+    else:
+        lines.append("⚠️ هیچ مسیر سالمی نمونده.")
+    lines.append(
+        "اگه این مسیر مستقیم به یه سرور خارجی می‌ره، احتمالاً آی‌پی اون سرور محدود شده: با تست دانلود مطمئن شو "
+        "و آی‌پیش رو عوض کن. اگه از کلادفلر رد می‌شه، سرور اصلی و رکوردهای کلادفلر رو چک کن."
+    )
+    return "\n".join(lines)
+
+
+def relay_back(checks: list[dict]) -> str:
+    lines = ["✅ <b>مسیر دوباره کار می‌کنه</b>", ""]
+    lines += [f"✅ <b>{html.escape(c['name'])}</b>: {html.escape(c['detail'])}" for c in checks]
+    return "\n".join(lines)
+
+
+def relay_error(error: str) -> str:
+    return (
+        "⚠️ <b>بررسی خودکار سرور ایرانی خطا داد</b>\n"
+        f"<code>{html.escape(error)}</code>\n\n"
+        "تا درست بشه، از خراب شدن مسیرها خبردار نمی‌شی. برای دیدن جزئیات، روی سرور ایرانی بزن:\n"
+        "<code>journalctl -u zyron-relay-check -n 30 --no-pager</code>"
+    )
+
+
+def relay_stale(minutes: int) -> str:
+    return (
+        "⚠️ <b>از سرور ایرانی گزارشی نمی‌رسه</b>\n"
+        f"آخرین گزارش {fa(minutes)} دقیقه پیش رسیده.\n\n"
+        "یا خود سرور ایرانی خاموش یا قطعه، یا راهش به کلادفلر بسته شده، یا بررسی خودکارش متوقف شده. "
+        "روی سرور ایرانی بزن:\n<code>systemctl status zyron-relay-check.timer</code>"
+    )
+
+
+def relay_status(report: dict, now: int) -> str:
+    at = int(report.get("at") or 0)
+    lines = [
+        "🛰 <b>مسیرهای سرور ایرانی</b>",
+        f"آخرین گزارش: ساعت {clock(at * 1000)}، {fa(max(0, (now - at) // 60))} دقیقه پیش",
+        "",
+    ]
+    if report.get("error"):
+        lines.append(f"⚠️ خطا: <code>{html.escape(str(report['error']))}</code>")
+    for check in report.get("checks") or []:
+        mark = "✅" if check.get("ok") else "❌"
+        lines.append(f"{mark} <b>{html.escape(str(check.get('name')))}</b>: {html.escape(str(check.get('detail')))}")
+    return "\n".join(lines)

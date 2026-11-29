@@ -15,6 +15,7 @@ import hmac
 import html
 import json
 import logging
+import shlex
 import sqlite3
 import ssl
 import time
@@ -25,7 +26,8 @@ from urllib.parse import parse_qsl
 from aiohttp import web
 
 from . import texts as T
-from .logic import ServiceStatus
+from .logic import ServiceStatus, ShopError
+from .panel import PanelError
 from .utils import DAY_MS, fa, fmt_bytes, fmt_gb, jalali_date, now_ms, qr_svg, toman
 
 if TYPE_CHECKING:
@@ -48,6 +50,58 @@ ASSETS = {
     "go.css": "text/css; charset=utf-8",
     "vazirmatn-33.0.3.woff2": "font/woff2",
 }
+# The Iranian relay's health check (tools/relay_check.py) talks to /api/relay/*, with the RELAY_SECRET in
+# an X-Relay-Secret header. Its setup script downloads the check and the panel's own xray from here.
+TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
+RELAY_FILES = ("e2e_check.py", "relay_check.py")
+XRAY_BINARY = Path("/usr/local/x-ui/bin/xray-linux-amd64")
+RELAY_SETUP = r"""#!/usr/bin/env bash
+# Installs the relay health check: every 10 minutes it connects through each config like a customer and
+# reports to the bot, which tells the staff when a path breaks. Run as root on the Iranian relay server.
+set -euo pipefail
+BOT_URL=@BOT_URL@
+SECRET=@SECRET@
+DIR=/opt/zyron-relay
+fetch() { curl -fsS --retry 3 -H "X-Relay-Secret: $SECRET" -o "$2" "$BOT_URL/api/relay/files/$1"; }
+
+command -v python3 >/dev/null || { apt-get update -qq && apt-get install -y -qq python3; }
+mkdir -p "$DIR"
+echo "downloading xray and the check from the bot..."
+fetch xray "$DIR/xray.new" && chmod 755 "$DIR/xray.new" && mv -f "$DIR/xray.new" "$DIR/xray"
+fetch e2e_check.py "$DIR/e2e_check.py"
+fetch relay_check.py "$DIR/relay_check.py"
+"$DIR/xray" version | head -n 1
+(umask 077 && printf 'BOT_URL=%s\nRELAY_SECRET=%s\nXRAY=%s\n' "$BOT_URL" "$SECRET" "$DIR/xray" > /etc/zyron-relay.env)
+
+cat > /etc/systemd/system/zyron-relay-check.service <<EOF
+[Unit]
+Description=ZYRON relay health check
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/zyron-relay.env
+ExecStart=/usr/bin/python3 $DIR/relay_check.py
+TimeoutStartSec=600
+EOF
+cat > /etc/systemd/system/zyron-relay-check.timer <<'EOF'
+[Unit]
+Description=Run the ZYRON relay health check every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable --now zyron-relay-check.timer
+echo "first check, about a minute..."
+systemctl start zyron-relay-check.service || true
+journalctl -u zyron-relay-check.service -n 15 --no-pager -o cat
+"""
 SECURITY_HEADERS = {
     "Content-Security-Policy": (
         "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; "
@@ -173,6 +227,11 @@ def default_logo(brand: str) -> bytes:
     ).encode()
 
 
+def relay_setup_script(bot_url: str, secret: str) -> str:
+    """The shell script that installs the health check on the relay (served at /api/relay/setup)."""
+    return RELAY_SETUP.replace("@BOT_URL@", shlex.quote(bot_url)).replace("@SECRET@", shlex.quote(secret))
+
+
 def _json(data: dict, status: int = 200) -> web.Response:
     return web.json_response(
         data, status=status, headers={"Cache-Control": "no-store"}, dumps=lambda obj: json.dumps(obj, ensure_ascii=False)
@@ -223,6 +282,10 @@ class MiniApp:
         app.router.add_get("/api/me", self.api_me)
         app.router.add_post("/api/order", self.api_order)
         app.router.add_post("/api/trial", self.api_trial)
+        app.router.add_get("/api/relay/config", self.relay_config)
+        app.router.add_post("/api/relay/report", self.relay_report)
+        app.router.add_get("/api/relay/setup", self.relay_setup)
+        app.router.add_get("/api/relay/files/{name}", self.relay_file)
         return app
 
     async def start(self, bot: Bot) -> None:
@@ -298,6 +361,48 @@ class MiniApp:
 
     async def health(self, request: web.Request) -> web.Response:
         return web.Response(text="ok", headers={"Cache-Control": "no-store"})
+
+    # ---- the Iranian relay's health check ----------------------------------
+    def _relay_allowed(self, request: web.Request) -> bool:
+        secret = self.cfg.relay_secret
+        given = request.headers.get("X-Relay-Secret", "")
+        return bool(secret) and hmac.compare_digest(given.encode(), secret.encode())
+
+    async def relay_config(self, request: web.Request) -> web.Response:
+        if not self._relay_allowed(request):
+            raise web.HTTPNotFound()
+        try:
+            return _json(await self.sb.relay_config())
+        except (PanelError, ShopError) as exc:
+            log.warning("relay: no monitoring subscription: %s", exc)
+            return _json({"error": str(exc)}, 503)
+
+    async def relay_report(self, request: web.Request) -> web.Response:
+        if not self._relay_allowed(request):
+            raise web.HTTPNotFound()
+        try:
+            report = await request.json()
+        except ValueError:
+            return _json({"error": "not JSON"}, 400)
+        if not isinstance(report, dict):
+            return _json({"error": "not a report"}, 400)
+        await self.sb.relay_report(self.bot, report)
+        return _json({"ok": True})
+
+    async def relay_setup(self, request: web.Request) -> web.Response:
+        if not self._relay_allowed(request):
+            raise web.HTTPNotFound()
+        script = relay_setup_script(self.cfg.webapp_url.rstrip("/"), self.cfg.relay_secret)
+        return web.Response(text=script, content_type="text/plain", headers={"Cache-Control": "no-store"})
+
+    async def relay_file(self, request: web.Request) -> web.StreamResponse:
+        if not self._relay_allowed(request):
+            raise web.HTTPNotFound()
+        name = request.match_info["name"]
+        path = XRAY_BINARY if name == "xray" else TOOLS_DIR / name if name in RELAY_FILES else None
+        if path is None or not path.is_file():
+            raise web.HTTPNotFound()
+        return web.FileResponse(path, headers={"Cache-Control": "no-store", "Content-Type": "application/octet-stream"})
 
     # ---- API ---------------------------------------------------------------
     def _user(self, request: web.Request) -> dict:

@@ -1,0 +1,233 @@
+"""Health reports from the Iranian relay: the endpoints it uses, the staff alerts, /tunnels and the check script."""
+
+import asyncio
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from salesbot import texts as T
+from salesbot import webapp
+from salesbot.bot import RELAY_MONITOR_EMAIL, RELAY_REPORT_KEY
+from salesbot.config import ConfigError, load_config
+
+from test_flows import ADMIN, USER, Harness
+from test_webapp import WEBAPP, client_for
+
+REVIEWER = 222
+SECRET = "0123456789abcdef0123456789abcdef"
+ENV = {**WEBAPP, "RELAY_SECRET": SECRET, "REVIEWER_IDS": str(REVIEWER)}
+TOOLS = Path(__file__).resolve().parent.parent / "tools"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def relay(headers=None):
+    return {"X-Relay-Secret": SECRET, **(headers or {})}
+
+
+def report(*checks, error=None):
+    body = {"checks": [{"name": n, "target": "1.2.3.4:443", "ok": ok, "detail": d} for n, ok, d in checks]}
+    if error:
+        body = {"error": error}
+    return body
+
+
+def texts(h, chat):
+    return [p["text"] for p in h.tg.sent("sendMessage", chat)]
+
+
+def test_relay_settings():
+    env = {"BOT_TOKEN": "1:a", "ADMIN_IDS": "1", "PANEL_URL": "https://x/", "PANEL_TOKEN": "t", "SUB_URL_PREFIX": "https://s/", "CARD_NUMBER": "1"}
+    assert load_config(env).relay_secret == ""
+    cfg = load_config({**env, **WEBAPP, "RELAY_SECRET": SECRET, "RELAY_STALE_MINUTES": "45"})
+    assert (cfg.relay_secret, cfg.relay_stale_minutes) == (SECRET, 45)
+    for bad in (
+        {**WEBAPP, "RELAY_SECRET": "short"},
+        {"RELAY_SECRET": SECRET},  # nothing to report to
+        {**WEBAPP, "RELAY_SECRET": SECRET, "RELAY_STALE_MINUTES": "5"},
+    ):
+        with pytest.raises(ConfigError):
+            load_config({**env, **bad})
+
+
+def test_endpoints_need_the_secret_and_make_the_monitoring_client(tmp_path, monkeypatch):
+    async def scenario():
+        async with Harness(env=ENV) as h:
+            client = await client_for(h)
+            try:
+                for headers in ({}, {"X-Relay-Secret": "wrong"}, {"X-Relay-Secret": SECRET[:-1]}):
+                    assert (await client.get("/api/relay/config", headers=headers)).status == 404
+                    assert (await client.post("/api/relay/report", json={}, headers=headers)).status == 404
+                    assert (await client.get("/api/relay/setup", headers=headers)).status == 404
+                    assert (await client.get("/api/relay/files/relay_check.py", headers=headers)).status == 404
+                assert not h.panel.clients
+
+                config = await (await client.get("/api/relay/config", headers=relay())).json()
+                monitor = h.panel.clients[RELAY_MONITOR_EMAIL]
+                assert config["subscription"] == "https://sub.example.com:2096/s/" + monitor["subId"]
+                assert (monitor["limitIp"], monitor["totalGB"], monitor["expiryTime"], monitor["enable"]) == (0, 0, 0, True)
+                assert config["bytes"] == 300_000 and config["min_speed"] == 50_000
+                again = await (await client.get("/api/relay/config", headers=relay())).json()
+                assert again["subscription"] == config["subscription"]  # the same client, not a second one
+
+                del h.panel.clients[RELAY_MONITOR_EMAIL]  # deleted in the panel: made again
+                remade = await (await client.get("/api/relay/config", headers=relay())).json()
+                assert remade["subscription"].endswith(h.panel.clients[RELAY_MONITOR_EMAIL]["subId"])
+                h.panel.clients.clear()
+                h.panel.fail = True
+                failed = await client.get("/api/relay/config", headers=relay())
+                assert failed.status == 503 and "panel down" in (await failed.json())["error"]
+
+                setup = await client.get("/api/relay/setup", headers=relay())
+                script = await setup.text()
+                assert setup.status == 200 and setup.headers["Cache-Control"] == "no-store"
+                assert "BOT_URL=https://app.example.com\n" in script and f"SECRET={SECRET}\n" in script
+                assert "zyron-relay-check.timer" in script and "/api/relay/files/$1" in script and "fetch xray" in script
+
+                for name in ("relay_check.py", "e2e_check.py"):
+                    response = await client.get(f"/api/relay/files/{name}", headers=relay())
+                    assert response.status == 200 and await response.read() == (TOOLS / name).read_bytes()
+                assert (await client.get("/api/relay/files/..%2Fsalesbot%2Fbot.py", headers=relay())).status == 404
+                assert (await client.get("/api/relay/files/xray", headers=relay())).status == 404  # no x-ui here
+                fake_xray = tmp_path / "xray"
+                fake_xray.write_bytes(b"\x7fELF fake")
+                monkeypatch.setattr(webapp, "XRAY_BINARY", fake_xray)
+                response = await client.get("/api/relay/files/xray", headers=relay())
+                assert response.status == 200 and await response.read() == b"\x7fELF fake"
+
+                assert (await client.post("/api/relay/report", data="nope", headers=relay())).status == 400
+                assert (await client.post("/api/relay/report", json=[1], headers=relay())).status == 400
+            finally:
+                await client.close()
+
+        async with Harness(env=WEBAPP) as h:  # RELAY_SECRET not set: nothing there
+            client = await client_for(h)
+            try:
+                assert (await client.get("/api/relay/config", headers={"X-Relay-Secret": ""})).status == 404
+            finally:
+                await client.close()
+
+    run(scenario())
+
+
+def test_staff_hear_when_a_path_breaks_and_comes_back():
+    async def scenario():
+        async with Harness(env=ENV) as h:
+            client = await client_for(h)
+            try:
+                async def post(body):
+                    response = await client.post("/api/relay/report", json=body, headers=relay())
+                    assert response.status == 200 and (await response.json()) == {"ok": True}
+
+                await post(report(("ZYRON-Tunnel", True, "page 204, 300 KB download 5.0 MB/s"), ("S2-reality", True, "ok")))
+                assert not h.tg.sent("sendMessage")
+
+                await post(report(("ZYRON-Tunnel", True, "ok"), ("S2-reality", False, "curl: (28) Operation timed out")))
+                for chat in (ADMIN, REVIEWER):
+                    alert = texts(h, chat)[-1]
+                    assert "یه مسیر از سرور ایرانی کار نمی‌کنه" in alert and "S2-reality" in alert and "timed out" in alert
+                    assert "مسیرهای سالم: <b>ZYRON-Tunnel</b>" in alert
+                await post(report(("ZYRON-Tunnel", True, "ok"), ("S2-reality", False, "still down")))
+                assert len(texts(h, ADMIN)) == 1  # told once
+
+                await post(report(("ZYRON-Tunnel", True, "ok"), ("S2-reality", True, "page 204, 300 KB download 4.2 MB/s")))
+                back = texts(h, REVIEWER)[-1]
+                assert "مسیر دوباره کار می‌کنه" in back and "S2-reality" in back
+
+                await post(report(error="URLError: subscription unreachable"))
+                assert "خطا داد" in texts(h, ADMIN)[-1] and "subscription unreachable" in texts(h, ADMIN)[-1]
+                assert len(texts(h, REVIEWER)) == 2  # check errors go to admins only
+                await post({"checks": []})  # an empty subscription is an error too, already reported
+                assert len(texts(h, ADMIN)) == 3
+                await post(report(("ZYRON-Tunnel", False, "down"), ("S2-reality", False, "down")))
+                assert texts(h, ADMIN)[-2] == T.RELAY_FIXED and "هیچ مسیر سالمی نمونده" in texts(h, ADMIN)[-1]
+            finally:
+                await client.close()
+
+    run(scenario())
+
+
+def test_watchdog_and_tunnels_command():
+    async def scenario():
+        async with Harness(env=ENV) as h:
+            await h.text(ADMIN, "/start")
+            await h.text(ADMIN, "/tunnels")
+            assert texts(h, ADMIN)[-1] == T.RELAY_NO_REPORT
+            await h.bot._check_relay_reports(h.app.bot)  # never set up: quiet
+            assert len(texts(h, ADMIN)) == 2
+
+            await h.bot.relay_report(h.app.bot, report(("ZYRON-Tunnel", True, "page 204"), ("S2-reality", False, "timed out")))
+            await h.text(REVIEWER, "/tunnels")
+            status = texts(h, REVIEWER)[-1]
+            assert "مسیرهای سرور ایرانی" in status and "✅ <b>ZYRON-Tunnel</b>: page 204" in status
+            assert "❌ <b>S2-reality</b>: timed out" in status and "۰ دقیقه پیش" in status
+            calls = len(h.tg.calls)
+            await h.text(USER, "/tunnels")  # staff only
+            assert len(h.tg.calls) == calls
+
+            saved = json.loads(h.db.get_setting(RELAY_REPORT_KEY)["value"])
+            saved["at"] -= 31 * 60
+            h.db.set_setting(RELAY_REPORT_KEY, json.dumps(saved))
+            await h.bot._check_relay_reports(h.app.bot)
+            await h.bot._check_relay_reports(h.app.bot)
+            stale = [t for t in texts(h, ADMIN) if "گزارشی نمی‌رسه" in t]
+            assert len(stale) == 1 and "۳۱ دقیقه" in stale[0]
+            assert not any("گزارشی نمی‌رسه" in t for t in texts(h, REVIEWER))
+            await h.bot.relay_report(h.app.bot, report(("ZYRON-Tunnel", True, "ok"), ("S2-reality", False, "timed out")))
+            assert texts(h, ADMIN)[-1] == T.RELAY_BACK
+
+        async with Harness() as h:
+            await h.text(ADMIN, "/tunnels")
+            assert texts(h, ADMIN)[-1] == T.RELAY_OFF
+
+    run(scenario())
+
+
+def load_relay_check():
+    spec = importlib.util.spec_from_file_location("relay_check", TOOLS / "relay_check.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(TOOLS))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(TOOLS))
+    return module
+
+
+def test_check_script_retries_and_reports(monkeypatch):
+    rc = load_relay_check()
+    monkeypatch.setattr(rc, "RETRY_AFTER", 0)
+    links = ["vless://u@1.2.3.4:443?type=ws&security=tls&sni=a.example#ZYRON-Tunnel", "vless://u@1.2.3.4:443?security=reality#S2"]
+    monkeypatch.setattr(rc.e2e, "fetch_links", lambda url: links if url == "https://sub/x" else [])
+    attempts = []
+
+    def check(outbound, download, label, min_speed):
+        attempts.append((outbound["settings"]["vnext"][0]["port"], download, label, min_speed))
+        if len(attempts) == 2:  # the second config fails once, then works
+            return False, "curl: (28) timed out"
+        return True, "page 204"
+
+    monkeypatch.setattr(rc.e2e, "check", check)
+    checks = rc.run_checks({"subscription": "https://sub/x", "bytes": 200_000, "min_speed": 1000})
+    assert [(c["name"], c["ok"]) for c in checks] == [("ZYRON-Tunnel", True), ("S2", True)]
+    assert len(attempts) == 3 and attempts[0][1:] == ("https://speed.cloudflare.com/__down?bytes=200000", "200 KB", 1000)
+
+    sent = []
+    monkeypatch.setenv("BOT_URL", "https://bot")
+    monkeypatch.setenv("RELAY_SECRET", SECRET)
+    monkeypatch.setattr(rc, "call", lambda path, payload=None: sent.append((path, payload)) or {"subscription": "https://sub/x"})
+    rc.main()
+    assert [p for p, _ in sent] == ["/api/relay/config", "/api/relay/report"] and len(sent[1][1]["checks"]) == 2
+
+    def broken(outbound, *args):
+        raise FileNotFoundError("xray")
+
+    monkeypatch.setattr(rc.e2e, "check", broken)
+    sent.clear()
+    rc.main()
+    assert sent[-1][1] == {"error": "FileNotFoundError: xray"}

@@ -84,6 +84,8 @@ class FakePanel:
         self.clients[client["email"]] = dict(client)
 
     async def get_client(self, email):
+        if email not in self.clients:
+            raise PanelError("panel error: record not found")
         return dict(self.clients[email])
 
     async def reset_traffic(self, email):

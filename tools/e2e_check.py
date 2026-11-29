@@ -123,7 +123,10 @@ def curl(url: str) -> tuple[bool, str]:
     return True, result.stdout.strip()
 
 
-def check(outbound: dict) -> tuple[bool, str]:
+def check(outbound: dict, download: str = DOWNLOAD, label: str = "2 MB", min_speed: float = 0) -> tuple[bool, str]:
+    """Start xray with `outbound` and load a page and a file through it. (ok, what happened)
+
+    min_speed (bytes/s) fails a download that works but is slower than that."""
     config = {
         "log": {"loglevel": "warning"},
         "inbounds": [{"listen": "127.0.0.1", "port": LOCAL_PORT, "protocol": "socks", "settings": {"udp": False}}],
@@ -144,11 +147,16 @@ def check(outbound: dict) -> tuple[bool, str]:
             log.seek(0)
             tail = " | ".join(line for line in log.read().strip().splitlines()[-2:])
             return False, f"{page}" + (f" | xray: {tail}" if tail else "")
-        ok, download = curl(DOWNLOAD)
+        ok, result = curl(download)
         if not ok:
-            return False, f"page loaded ({page.split()[0]}) but the 2 MB download failed: {download}"
-        code, speed, seconds = download.split()
-        return True, f"page {page.split()[0]}, 2 MB download {float(speed) / 1e6:.1f} MB/s"
+            return False, f"page loaded ({page.split()[0]}) but the {label} download failed: {result}"
+        code, speed, _ = result.split()
+        detail = f"page {page.split()[0]}, {label} download {float(speed) / 1e6:.1f} MB/s"
+        if code != "200":
+            return False, f"{detail} (HTTP {code})"
+        if float(speed) < min_speed:
+            return False, f"{detail}: too slow"
+        return True, detail
     finally:
         xray.terminate()
         try:

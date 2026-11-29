@@ -65,6 +65,10 @@ class Config:
     # Check every this many minutes whether the servers can be reached from Iran (check-host.net). 0 = off.
     monitor_minutes: int = 10
     monitor_targets: tuple[str, ...] = ()  # host:port to check instead of the servers in the subscription
+    # Health reports from an Iranian relay server (tools/relay_check.py), sent to the Mini App web server.
+    # Off while relay_secret is empty; staff hear when reports stop for relay_stale_minutes.
+    relay_secret: str = ""
+    relay_stale_minutes: int = 30
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -129,12 +133,20 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         monitor_minutes = int(get("MONITOR_MINUTES", "10"))
         if monitor_minutes != 0 and not 5 <= monitor_minutes <= 1440:
             raise ConfigError("MONITOR_MINUTES must be between 5 and 1440 (0 = off)")
+        relay_stale_minutes = int(get("RELAY_STALE_MINUTES", "30"))
+        if not 15 <= relay_stale_minutes <= 1440:
+            raise ConfigError("RELAY_STALE_MINUTES must be between 15 and 1440")
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
     if not 0 <= webapp_port <= 65535:
         raise ConfigError("WEBAPP_PORT must be between 1 and 65535 (0 = Mini App off)")
     if webapp_url and not webapp_port:
         raise ConfigError("WEBAPP_URL is set but WEBAPP_PORT is not: the Mini App needs its web server")
+    relay_secret = get("RELAY_SECRET", "")
+    if relay_secret and len(relay_secret) < 16:
+        raise ConfigError("RELAY_SECRET must be at least 16 characters (bash install.sh relay makes one)")
+    if relay_secret and not webapp_url:
+        raise ConfigError("RELAY_SECRET is set but the Mini App web server is not (WEBAPP_URL): the relay reports to it")
 
     try:
         return Config(
@@ -172,6 +184,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             trongrid_api_key=get("TRONGRID_API_KEY", ""),
             monitor_minutes=monitor_minutes,
             monitor_targets=targets,
+            relay_secret=relay_secret,
+            relay_stale_minutes=relay_stale_minutes,
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Health check for the Iranian relay server, run every 10 minutes by a systemd timer.
+
+It asks the bot (through Cloudflare) for the monitoring subscription, connects through every config in it
+exactly as a customer would, downloads a small file through each, and sends the results back to the bot,
+which tells the staff when a path breaks or recovers. A failed config is tried once more before it counts.
+
+The bot's setup script (GET /api/relay/setup) installs it. Settings come from the environment:
+    BOT_URL       https address of the bot's Mini App server, e.g. https://app.example.com
+    RELAY_SECRET  the bot's RELAY_SECRET
+    XRAY          path of the xray binary
+Standard library only; needs e2e_check.py next to it.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2e_check as e2e  # noqa: E402
+
+RETRY_AFTER = 20  # seconds before a failed config is tried again
+
+
+def call(path: str, payload: dict | None = None) -> dict:
+    """GET (or POST `payload` to) the bot's relay API."""
+    url = os.environ["BOT_URL"].rstrip("/") + path
+    data = json.dumps(payload).encode() if payload is not None else None
+    request = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "X-Relay-Secret": os.environ["RELAY_SECRET"],
+            "Content-Type": "application/json",
+            "User-Agent": "zyron-relay-check",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode())
+
+
+def run_checks(config: dict) -> list[dict]:
+    size = int(config.get("bytes", 300_000))
+    download = config.get("download") or f"https://speed.cloudflare.com/__down?bytes={size}"
+    min_speed = float(config.get("min_speed", 50_000))
+    label = f"{size // 1000} KB"
+    checks = []
+    for link in e2e.fetch_links(config["subscription"]):
+        try:
+            name, target, outbound = e2e.parse_vless(link)
+        except (ValueError, KeyError) as exc:
+            checks.append({"name": "?", "target": "", "ok": False, "detail": f"could not read a config: {exc}"})
+            continue
+        ok, detail = e2e.check(outbound, download, label, min_speed)
+        if not ok:
+            time.sleep(RETRY_AFTER)
+            ok, detail = e2e.check(outbound, download, label, min_speed)
+        checks.append({"name": name, "target": target, "ok": ok, "detail": detail})
+    return checks
+
+
+def main() -> None:
+    e2e.XRAY = os.environ.get("XRAY", "/opt/zyron-relay/xray")
+    config = call("/api/relay/config")
+    try:
+        report = {"checks": run_checks(config)}
+    except Exception as exc:  # noqa: BLE001 - whatever went wrong is reported to the bot
+        report = {"error": f"{exc.__class__.__name__}: {exc}"}
+    call("/api/relay/report", report)
+    for check in report.get("checks", []):
+        print(f"{'OK  ' if check['ok'] else 'FAIL'} {check['name']} ({check['target']}): {check['detail']}")
+    if "error" in report:
+        print("ERROR", report["error"])
+
+
+if __name__ == "__main__":
+    main()

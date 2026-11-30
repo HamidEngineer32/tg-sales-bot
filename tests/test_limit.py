@@ -112,11 +112,28 @@ def test_customers_are_told_and_admins_can_apply_it():
             finally:
                 await api.close()
 
-        async with Harness() as h:  # no IP_LIMIT
+        async with Harness() as h:  # no IP_LIMIT: /applylimit takes the limit off the subscriptions that have one
             await h.text(ADMIN, "/start")
+            for label, limit in (("1", 2), ("2", 0), ("3", 5)):
+                service = await h.bot.shop.create_service(USER, 20, 30, None, label=label)
+                h.panel.clients[service["email"]]["limitIp"] = limit
             await h.text(ADMIN, "/applylimit")
-            assert "IP_LIMIT" in h.tg.sent("sendMessage", ADMIN)[-1]["text"]
+            await asyncio.sleep(0.2)
+            report = h.tg.sent("sendMessage", ADMIN)[-1]["text"]
+            assert "محدودیتشون برداشته شد: ۲" in report and "از قبل محدودیت نداشتن: ۱" in report and "IP_LIMIT" in report
+            assert [c["limitIp"] for c in h.panel.clients.values()] == [0, 0, 0]
             await h.text(ADMIN, T.BTN_GUIDE)
             assert "دستگاه" not in h.tg.sent("sendMessage", ADMIN)[-1]["text"]
+            before = len(h.tg.calls)
+            await h.bot._warn_limit_behind_relay(h.app.bot)  # no limit, no relay: nothing to warn of
+            assert len(h.tg.calls) == before
+
+        relay = {**WEBAPP, "RELAY_SECRET": "0123456789abcdef0123456789abcdef"}
+        async with Harness(env={"IP_LIMIT": "2", **relay}) as h:  # a limit behind a relay bans the relay itself
+            await h.bot._warn_limit_behind_relay(h.app.bot)
+            assert "IP_LIMIT=0" in h.tg.sent("sendMessage", ADMIN)[-1]["text"]
+        async with Harness(env={"IP_LIMIT": "0", **relay}) as h:
+            await h.bot._warn_limit_behind_relay(h.app.bot)
+            assert not h.tg.sent("sendMessage", ADMIN)
 
     run(scenario())

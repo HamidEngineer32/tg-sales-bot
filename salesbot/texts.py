@@ -92,7 +92,7 @@ ADMIN_HELP = (
     "مثال: <code>/give @ali</code> یا <code>/give 123456789 20 30</code>\n\n"
     "/broadcast  پیام همگانی\n"
     "/inbounds  ورودی‌های پنل (برای INBOUND_IDS)\n"
-    "/applylimit  اعمال محدودیت تعداد دستگاه (IP_LIMIT) روی اشتراک‌های قبلی\n"
+    "/applylimit  اعمال محدودیت تعداد دستگاه (IP_LIMIT) روی اشتراک‌های قبلی. با IP_LIMIT=0 محدودیت رو از همه برمی‌داره\n"
     "/adlink  اسم: لینک جدا برای یه تبلیغ\n"
     "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
     "/usdtrate  قیمت هر تتر به تومان، برای پرداخت با تتر (۰ = خاموش)\n"
@@ -769,10 +769,28 @@ def limit_applied(devices: int, changed: int, kept: int, failed: int) -> str:
     return "\n".join(lines)
 
 
-LIMIT_NOT_SET = (
-    "محدودیت دستگاه تنظیم نشده.\n"
-    "اول توی فایل <code>.env</code> مقدار <code>IP_LIMIT</code> رو بذار (مثلاً <code>IP_LIMIT=2</code>)، "
-    "ربات رو ری‌استارت کن و بعد دوباره /applylimit رو بزن."
+def limit_cleared(changed: int, free: int, failed: int) -> str:
+    lines = [
+        "📱 محدودیت دستگاه خاموشه (<code>IP_LIMIT=0</code>) و از روی اشتراک‌ها برداشته شد.",
+        "",
+        f"✅ اشتراک‌هایی که محدودیتشون برداشته شد: {fa(changed)}",
+        f"↩️ اشتراک‌هایی که از قبل محدودیت نداشتن: {fa(free)}",
+    ]
+    if failed:
+        lines.append(f"⚠️ ناموفق (توی لاگ ربات رو ببین): {fa(failed)}")
+    lines += [
+        "",
+        "برای گذاشتن محدودیت، توی <code>.env</code> مثلاً بذار <code>IP_LIMIT=2</code>، ربات رو ری‌استارت کن و دوباره "
+        "/applylimit رو بزن. اگه مشتری‌ها از یه سرور واسط یا CDN وصل می‌شن، محدودیت نذار: همه با آی‌پی همون واسط دیده می‌شن.",
+    ]
+    return "\n".join(lines)
+
+
+LIMIT_BEHIND_RELAY = (
+    "⚠️ <b>محدودیت دستگاه (IP_LIMIT) روشنه، ولی مشتری‌ها از سرور واسط وصل می‌شن</b>\n"
+    "پنل همه‌ی مشتری‌ها رو با آی‌پی سرور واسط می‌بینه، فکر می‌کنه یه نفر از چند دستگاه وصله و Fail2ban همون آی‌پی رو "
+    "می‌بنده. اون‌وقت همه با هم قطع می‌شن.\n\n"
+    "توی <code>.env</code> بذار <code>IP_LIMIT=0</code>، ربات رو ری‌استارت کن و /applylimit رو بزن."
 )
 
 

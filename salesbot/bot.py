@@ -235,6 +235,7 @@ class SalesBot:
         if self.miniapp:
             await self._start_miniapp(app.bot)
         self._tasks.append(asyncio.create_task(self._set_profile(app.bot)))
+        self._tasks.append(asyncio.create_task(self._warn_limit_behind_relay(app.bot)))
 
     async def _set_profile(self, bot: Bot) -> None:
         """Description, short description and command menus (users, reviewers, admins) in Telegram."""
@@ -1597,15 +1598,28 @@ class SalesBot:
         await update.effective_message.reply_text(T.ads_report(self.db.source_report(since), days), parse_mode=HTML)
 
     async def cmd_applylimit(self, update: Update, context: Ctx) -> None:
+        """/applylimit: give the subscriptions made before IP_LIMIT was set that limit; with IP_LIMIT=0,
+        take the limit off all of them."""
         if self.cfg.ip_limit <= 0:
-            await update.effective_message.reply_text(T.LIMIT_NOT_SET, parse_mode=HTML)
-            return
-        await update.effective_message.reply_text(f"⏳ در حال اعمال محدودیت {fa(self.cfg.ip_limit)} دستگاه…")
+            await update.effective_message.reply_text("⏳ در حال برداشتن محدودیت دستگاه از اشتراک‌ها…")
+        else:
+            await update.effective_message.reply_text(f"⏳ در حال اعمال محدودیت {fa(self.cfg.ip_limit)} دستگاه…")
         context.application.create_task(self._run_apply_limit(context.bot, update.effective_chat.id))
 
     async def _run_apply_limit(self, bot: Bot, chat_id: int) -> None:
-        changed, kept, failed = await self.shop.apply_ip_limit()
-        await bot.send_message(chat_id, T.limit_applied(self.cfg.ip_limit, changed, kept, failed))
+        if self.cfg.ip_limit <= 0:
+            text = T.limit_cleared(*await self.shop.clear_ip_limit())
+        else:
+            changed, kept, failed = await self.shop.apply_ip_limit()
+            text = T.limit_applied(self.cfg.ip_limit, changed, kept, failed)
+        await bot.send_message(chat_id, text, parse_mode=HTML)
+
+    async def _warn_limit_behind_relay(self, bot: Bot) -> None:
+        """A device limit counts IP addresses, and behind a relay every customer has the relay's: the panel
+        sees one customer on "too many devices" and Fail2ban bans the relay, cutting everybody off."""
+        if self.cfg.relay_secret and self.cfg.ip_limit > 0:
+            log.warning("IP_LIMIT is set, but customers come through a relay: set IP_LIMIT=0 and send /applylimit")
+            await self._tell_admins(bot, T.LIMIT_BEHIND_RELAY, actor_id=0)
 
     async def cmd_inbounds(self, update: Update, context: Ctx) -> None:
         try:

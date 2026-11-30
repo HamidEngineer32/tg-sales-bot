@@ -251,6 +251,22 @@ class Shop:
                 failed += 1
         return changed, kept, failed
 
+    async def clear_ip_limit(self) -> tuple[int, int, int]:
+        """Take the device limit off every subscription. Returns (changed, had none, failed)."""
+        changed = free = failed = 0
+        for service in self.db.active_services():
+            try:
+                client = await self.panel.get_client(service["email"])
+                if int(client.get("limitIp") or 0) <= 0:
+                    free += 1
+                    continue
+                await self.panel.update_client(service["email"], {"limitIp": 0})
+                changed += 1
+            except PanelError as exc:
+                log.warning("removing the device limit of %s failed: %s", service["email"], exc)
+                failed += 1
+        return changed, free, failed
+
     async def status(self, service: sqlite3.Row) -> ServiceStatus:
         return compute_status(await self.panel.traffic(service["email"]), now_ms())
 

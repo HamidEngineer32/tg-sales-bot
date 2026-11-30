@@ -35,9 +35,13 @@ def test_reviewer_checks_receipts_but_has_no_admin_powers():
             await h.text(REVIEWER, "/admin")
             assert "بررسی رسیدها" in texts_to(h, REVIEWER)[-1]
             before = len(h.tg.calls)
-            for command in ("/stats", "/broadcast", "/addplan x | 1 | 1 | 1", "/plans", "/inbounds"):
+            for command in ("/broadcast", "/addplan x | 1 | 1 | 1", "/plans", "/inbounds", "/trialoffer 50"):
                 await h.text(REVIEWER, command)
             assert len(h.tg.calls) == before  # all ignored
+            await h.text(REVIEWER, "/stats")  # the counts, without the money
+            counts = texts_to(h, REVIEWER)[-1]
+            assert "مشتری‌ها (کسایی که اشتراک دارن): ۰" in counts and "رسیدهای در انتظار" in counts
+            assert "دریافتی" not in counts and "تومان" not in counts
             await h.text(ADMIN, "/admin")
             assert "/broadcast" in texts_to(h, ADMIN)[-1]
 

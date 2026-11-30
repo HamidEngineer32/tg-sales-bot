@@ -40,7 +40,8 @@ def test_profile_and_menus_per_role():
             menu = menus(h)
             assert menu["default"] == ["start", "buy", "my", "wallet", "trial", "invite", "help", "support"]
             assert {"stats", "broadcast", "give", "buy"} <= set(menu[ADMIN])
-            assert {"pending", "give", "user", "buy"} <= set(menu[REVIEWER]) and "stats" not in menu[REVIEWER]
+            assert {"pending", "give", "user", "buy", "stats"} <= set(menu[REVIEWER])
+            assert not {"plans", "broadcast", "ads", "usdtrate"} & set(menu[REVIEWER])
             assert len(menu[ADMIN]) == len(set(menu[ADMIN]))  # "admin"/"pending"... appear once
 
         async with Harness(env={"TRIAL_ENABLED": "false", "REFERRAL_PERCENT": "0"}) as h:

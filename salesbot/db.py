@@ -685,6 +685,9 @@ class DB:
         return {
             "users": self._one("SELECT COUNT(*) AS n FROM users")["n"],
             "services": self._one("SELECT COUNT(*) AS n FROM services WHERE active = 1 AND is_trial = 0")["n"],
+            "customers": self._one(
+                "SELECT COUNT(DISTINCT tg_id) AS n FROM services WHERE active = 1 AND is_trial = 0"
+            )["n"],
             "trials": self._one("SELECT COUNT(*) AS n FROM services WHERE is_trial = 1")["n"],
             "pending": self._one("SELECT COUNT(*) AS n FROM orders WHERE status = 'pending'")["n"],
             # money that came in: paid by card or USDT, top-ups too; not what was spent from a wallet

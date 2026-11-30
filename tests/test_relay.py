@@ -367,6 +367,11 @@ def test_traffic_allowance_from_the_relay_counters():
 
                 await h.text(REVIEWER, "/tunnels")
                 assert "📊 ترافیک: ۴۳.۱ از ۵۰ گیگ (۸۶٪)" in texts(h, REVIEWER)[-1]
+                await h.text(REVIEWER, "/stats")  # the staff's counts say what is left too
+                assert "ترافیک سرور ایرانی: ۴۳.۱ از ۵۰ گیگ (۸۶٪)، مونده: ۶.۹ گیگ" in texts(h, REVIEWER)[-1]
+                assert "دریافتی" not in texts(h, REVIEWER)[-1]
+                await h.text(ADMIN, "/stats")
+                assert "مونده: ۶.۹ گیگ" in texts(h, ADMIN)[-1] and "دریافتی" in texts(h, ADMIN)[-1]
 
                 # a report of a failed check still counts the traffic; nonsense counters are ignored
                 response = await client.post(

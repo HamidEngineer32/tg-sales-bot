@@ -104,6 +104,7 @@ REVIEWER_HELP = (
     "⚙️ <b>بررسی رسیدها و اشتراک دستی</b>\n\n"
     "رسید هر خرید با دکمه‌ی «تأیید» و «رد» برات میاد.\n\n"
     "/pending  رسیدهای در انتظار تأیید\n"
+    "/stats  تعداد مشتری‌ها و اشتراک‌ها، و ترافیک مونده‌ی سرور ایرانی\n"
     "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
     "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n"
     "/traffic  ترافیک سرور ایرانی: چقدر مصرف شده و کی تموم می‌شه\n"
@@ -516,13 +517,22 @@ def fulfil_error(error: str) -> str:
     )
 
 
-def stats_text(s: dict[str, int]) -> str:
-    return (
+def stats_text(s: dict[str, int], money: bool = True, usage: Usage | None = None) -> str:
+    """`money`: with what was paid, for admins; reviewers see the counts only. `usage`: the relay's traffic."""
+    counts = (
         "📊 <b>آمار</b>\n\n"
         f"👥 کاربرها: {fa(s['users'])}\n"
+        f"👤 مشتری‌ها (کسایی که اشتراک دارن): {fa(s.get('customers', 0))}\n"
         f"📦 اشتراک‌های فعال (بدون تست): {fa(s['services'])}\n"
         f"🎁 اکانت‌های تست داده‌شده: {fa(s['trials'])}\n"
-        f"🧾 رسیدهای در انتظار: {fa(s['pending'])}\n\n"
+        f"🧾 رسیدهای در انتظار: {fa(s['pending'])}"
+    )
+    if usage is not None:
+        counts += f"\n📡 ترافیک سرور ایرانی: {_traffic_used(usage)}، مونده: {_gigs(usage.left)} گیگ"
+    if not money:
+        return counts
+    return (
+        counts + "\n\n"
         f"💰 دریافتی امروز: {toman(s['sales_today'])} تومان\n"
         f"💰 دریافتی ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} خرید و تمدید)\n"
         f"🎁 اشتراک‌های دستی ۳۰ روز اخیر: {fa(s.get('manual_30d', 0))}"
@@ -781,6 +791,7 @@ USER_COMMANDS = [
 REVIEWER_COMMANDS = [
     ("admin", "راهنمای بررسی رسیدها"),
     ("pending", "رسیدهای در انتظار تأیید"),
+    ("stats", "تعداد مشتری‌ها و اشتراک‌ها"),
     ("servers", "وضعیت سرورها از داخل ایران"),
     ("tunnels", "مسیرهای سرور ایرانی"),
     ("traffic", "ترافیک سرور ایرانی"),

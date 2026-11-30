@@ -184,11 +184,11 @@ class SalesBot:
             "servers": self.cmd_servers,
             "tunnels": self.cmd_tunnels,
             "traffic": self.cmd_traffic,
+            "stats": self.cmd_stats,
         }
         for name, handler in staff_commands.items():
             app.add_handler(CommandHandler(name, self._staff_only(handler), filters=private))
         admin_commands = {
-            "stats": self.cmd_stats,
             "plans": self.cmd_plans,
             "addplan": self.cmd_addplan,
             "delplan": self.cmd_delplan,
@@ -1160,7 +1160,12 @@ class SalesBot:
         await update.effective_message.reply_text(help_text, parse_mode=HTML)
 
     async def cmd_stats(self, update: Update, context: Ctx) -> None:
-        await update.effective_message.reply_text(T.stats_text(self.db.stats()), parse_mode=HTML)
+        """/stats: how many customers and subscriptions, for all the staff; the money only for admins."""
+        usage = None
+        if self.cfg.relay_secret:
+            usage = traffic.usage(self._relay_traffic_state(), self.cfg.relay_traffic_both, int(time.time()))
+        text = T.stats_text(self.db.stats(), money=self.cfg.is_admin(update.effective_user.id), usage=usage)
+        await update.effective_message.reply_text(text, parse_mode=HTML)
 
     async def cmd_pending(self, update: Update, context: Ctx) -> None:
         orders = self.db.pending_orders()

@@ -12,8 +12,9 @@ import pytest
 
 from salesbot import texts as T
 from salesbot import webapp
-from salesbot.bot import RELAY_MONITOR_EMAIL, RELAY_REPORT_KEY
+from salesbot.bot import RELAY_MONITOR_EMAIL, RELAY_REPORT_KEY, RELAY_TRAFFIC_KEY
 from salesbot.config import ConfigError, load_config
+from salesbot.traffic import GB
 
 from test_flows import ADMIN, USER, Harness
 from test_webapp import WEBAPP, client_for
@@ -47,9 +48,11 @@ def test_relay_settings():
     env = {"BOT_TOKEN": "1:a", "ADMIN_IDS": "1", "PANEL_URL": "https://x/", "PANEL_TOKEN": "t", "SUB_URL_PREFIX": "https://s/", "CARD_NUMBER": "1"}
     assert load_config(env).relay_secret == ""
     cfg = load_config({**env, **WEBAPP, "RELAY_SECRET": SECRET, "RELAY_STALE_MINUTES": "45"})
-    assert (cfg.relay_secret, cfg.relay_stale_minutes) == (SECRET, 45)
+    assert (cfg.relay_secret, cfg.relay_stale_minutes, cfg.relay_traffic_both) == (SECRET, 45, False)
+    assert load_config({**env, **WEBAPP, "RELAY_SECRET": SECRET, "RELAY_TRAFFIC_COUNT": "Both"}).relay_traffic_both
     for bad in (
         {**WEBAPP, "RELAY_SECRET": "short"},
+        {"RELAY_TRAFFIC_COUNT": "all"},
         {"RELAY_SECRET": SECRET},  # nothing to report to
         {**WEBAPP, "RELAY_SECRET": SECRET, "RELAY_STALE_MINUTES": "5"},
     ):
@@ -204,9 +207,10 @@ def load_relay_check():
     return module
 
 
-def test_check_script_retries_and_reports(monkeypatch):
+def test_check_script_retries_and_reports(monkeypatch, capsys):
     rc = load_relay_check()
     monkeypatch.setattr(rc, "RETRY_AFTER", 0)
+    monkeypatch.setattr(rc, "traffic_counters", lambda: None)
     links = ["vless://u@1.2.3.4:443?type=ws&security=tls&sni=a.example#ZYRON-Tunnel", "vless://u@1.2.3.4:443?security=reality#S2"]
     monkeypatch.setattr(rc.e2e, "fetch_links", lambda url: links if url == "https://sub/x" else [])
     attempts = []
@@ -236,6 +240,44 @@ def test_check_script_retries_and_reports(monkeypatch):
     sent.clear()
     rc.main()
     assert sent[-1][1] == {"error": "FileNotFoundError: xray"}
+
+    # the server's traffic counters go along with every report, a failed one too
+    monkeypatch.setattr(rc, "traffic_counters", lambda: {"iface": "eth0", "rx": 5, "tx": 4})
+    sent.clear()
+    rc.main()
+    assert sent[-1][1] == {"error": "FileNotFoundError: xray", "net": {"iface": "eth0", "rx": 5, "tx": 4}}
+    assert "NET  eth0" in capsys.readouterr().out
+
+
+DEV = """Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 9000000      90    0    0    0     0          0         0  9000000      90    0    0    0     0       0          0
+  eth0: 5000000000 4000000    0    0    0     0          0         0 4600000000 3900000    0    0    0     0       0          0
+  eth1:     1200      10    0    0    0     0          0         0      800       9    0    0    0     0       0          0
+"""
+ROUTE = """Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+eth1\t00000000\t0101A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+eth0\t00000000\t01046B57\t0003\t0\t0\t100\t00000000\t0\t0\t0
+eth0\t00046B57\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
+"""
+
+
+def test_check_script_reads_the_traffic_counters(tmp_path):
+    rc = load_relay_check()
+    dev, route = tmp_path / "dev", tmp_path / "route"
+    dev.write_text(DEV)
+    route.write_text(ROUTE)
+    assert rc.default_interface(str(route)) == "eth0"  # the default route with the lowest metric
+    assert rc.traffic_counters(str(dev), str(route)) == {"iface": "eth0", "rx": 5_000_000_000, "tx": 4_600_000_000}
+    route.write_text(ROUTE.splitlines()[0] + "\n")  # no default route: the busiest interface, never lo
+    assert rc.default_interface(str(route)) is None
+    assert rc.traffic_counters(str(dev), str(route))["iface"] == "eth0"
+    assert rc.traffic_counters(str(dev), str(tmp_path / "missing"))["iface"] == "eth0"
+    assert rc.traffic_counters(str(tmp_path / "missing"), str(route)) is None
+    dev.write_text("\n".join(DEV.splitlines()[:3]) + "\n")  # only lo
+    assert rc.traffic_counters(str(dev), str(route)) is None
+    dev.write_text(DEV.replace("5000000000", "five"))
+    assert rc.traffic_counters(str(dev), str(route)) is None
 
 
 class FakeResponse:
@@ -278,3 +320,88 @@ def test_check_script_tries_the_bot_again(monkeypatch):
     with pytest.raises(urllib.error.HTTPError):
         rc.call("/api/relay/config")  # a wrong secret: not tried again
     assert answers == [b"{}"]
+
+
+def test_traffic_allowance_from_the_relay_counters():
+    async def scenario():
+        async with Harness(env=ENV) as h:
+            client = await client_for(h)
+            try:
+                async def post(rx_gb, tx_gb, **extra):
+                    body = {**report(("ZYRON-Tunnel", True, "ok")), "net": {"iface": "eth0", "rx": int(rx_gb * GB), "tx": int(tx_gb * GB)}}
+                    response = await client.post("/api/relay/report", json={**body, **extra}, headers=relay())
+                    assert response.status == 200
+
+                await h.text(ADMIN, "/start")
+                await h.text(ADMIN, "/traffic")
+                first = texts(h, ADMIN)[-1]
+                assert "هنوز نمی‌دونه" in first and T.RELAY_TRAFFIC_NOT_COUNTING in first
+
+                await post(5.0, 4.6)
+                await h.text(REVIEWER, "/traffic")  # reviewers can look
+                assert "هنوز نمی‌دونه" in texts(h, REVIEWER)[-1] and T.RELAY_TRAFFIC_NOT_COUNTING not in texts(h, REVIEWER)[-1]
+                await h.text(REVIEWER, "/traffic 4.63 50")  # but not set
+                assert texts(h, REVIEWER)[-1] == T.RELAY_TRAFFIC_ADMIN_ONLY
+                calls = len(h.tg.calls)
+                await h.text(USER, "/traffic")  # staff only
+                assert len(h.tg.calls) == calls
+                for unclear in ("/traffic 50", "/traffic 50 4.63", "/traffic abc"):
+                    await h.text(ADMIN, unclear)
+                    assert texts(h, ADMIN)[-1] == T.RELAY_TRAFFIC_USAGE
+                assert "sync" not in json.loads(h.db.get_setting(RELAY_TRAFFIC_KEY)["value"])
+
+                await h.text(ADMIN, "/traffic 40 / 50 GB")
+                status = texts(h, ADMIN)[-1]
+                assert "۴۰ از ۵۰ گیگ (۸۰٪)" in status and "مونده: ۱۰ گیگ" in status and "هنوز زوده" in status
+                assert "حساب خود ربات" not in status  # the first numbers: nothing to compare with
+
+                before = len(texts(h, ADMIN))
+                await post(6.0, 5.4)  # 1 GB more: 82%, and 70% was passed before the numbers came
+                assert len(texts(h, ADMIN)) == before
+                await post(8.0, 7.4)  # 3 GB more came in since the numbers (the busier direction): 86%
+                alert = texts(h, ADMIN)[-1]
+                assert "به ۸۵٪ رسید" in alert and "۴۳ از ۵۰ گیگ" in alert and "/traffic" in alert
+                assert not any("ترافیک" in t and "رسید" in t for t in texts(h, REVIEWER))  # admins only
+                await post(8.1, 7.5)
+                assert len(texts(h, ADMIN)) == before + 1  # told once
+
+                await h.text(REVIEWER, "/tunnels")
+                assert "📊 ترافیک: ۴۳.۱ از ۵۰ گیگ (۸۶٪)" in texts(h, REVIEWER)[-1]
+
+                # a report of a failed check still counts the traffic; nonsense counters are ignored
+                response = await client.post(
+                    "/api/relay/report", json={"error": "boom", "net": {"rx": int(15.1 * GB), "tx": int(14 * GB)}}, headers=relay()
+                )
+                assert response.status == 200
+                messages = texts(h, ADMIN)[before + 1 :]
+                assert any("تموم شده" in t for t in messages) and any("خطا داد" in t for t in messages)
+                for nonsense in ({"rx": "x", "tx": 1}, {"rx": -5, "tx": 1}, {"tx": 1}, "eth0", None):
+                    await post(0, 0, net=nonsense)
+                assert json.loads(h.db.get_setting(RELAY_TRAFFIC_KEY)["value"])["rx"] == int(15.1 * GB)
+
+                # new numbers after buying traffic; the bot's own estimate is shown next to them
+                await h.text(ADMIN, "/traffic ۵۰٫۲ ۵۵۰")
+                status = texts(h, ADMIN)[-1]
+                assert "۵۰.۲ از ۵۵۰ گیگ (۹٪)" in status and "حساب خود ربات تا قبل از این عددها: ۵۰.۱ گیگ" in status
+
+                # numbers that are 26 days old: a package bought then is about to expire, so the admins are asked again
+                saved = json.loads(h.db.get_setting(RELAY_TRAFFIC_KEY)["value"])
+                saved["sync"]["at"] -= 26 * 86400
+                h.db.set_setting(RELAY_TRAFFIC_KEY, json.dumps(saved))
+                await post(15.2, 14.1)
+                await post(15.3, 14.2)
+                assert sum("روز پیش داده شدن" in t for t in texts(h, ADMIN)) == 1
+                assert "۲۶ روز پیش" in texts(h, ADMIN)[-1] and not any("روز پیش داده شدن" in t for t in texts(h, REVIEWER))
+
+                await h.text(ADMIN, "/traffic off")
+                assert "هنوز نمی‌دونه" in texts(h, ADMIN)[-1]
+                await h.text(ADMIN, "/tunnels")
+                assert "📊" not in texts(h, ADMIN)[-1]
+            finally:
+                await client.close()
+
+        async with Harness() as h:
+            await h.text(ADMIN, "/traffic")
+            assert texts(h, ADMIN)[-1] == T.RELAY_OFF
+
+    run(scenario())

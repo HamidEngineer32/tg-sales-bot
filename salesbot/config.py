@@ -69,6 +69,9 @@ class Config:
     # Off while relay_secret is empty; staff hear when reports stop for relay_stale_minutes.
     relay_secret: str = ""
     relay_stale_minutes: int = 30
+    # The relay's traffic allowance (/traffic): True if its provider bills traffic in and out added together,
+    # False if it bills one direction.
+    relay_traffic_both: bool = False
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -147,6 +150,9 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("RELAY_SECRET must be at least 16 characters (bash install.sh relay makes one)")
     if relay_secret and not webapp_url:
         raise ConfigError("RELAY_SECRET is set but the Mini App web server is not (WEBAPP_URL): the relay reports to it")
+    relay_traffic_count = get("RELAY_TRAFFIC_COUNT", "one").lower()
+    if relay_traffic_count not in ("one", "both"):
+        raise ConfigError("RELAY_TRAFFIC_COUNT must be one (the provider bills one direction) or both")
 
     try:
         return Config(
@@ -186,6 +192,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             monitor_targets=targets,
             relay_secret=relay_secret,
             relay_stale_minutes=relay_stale_minutes,
+            relay_traffic_both=relay_traffic_count == "both",
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

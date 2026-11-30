@@ -36,6 +36,7 @@ from telegram.ext import (
 )
 
 from . import texts as T
+from . import traffic
 from .config import Config
 from .db import DB
 from .logic import USDT_MINUTES, USDT_RATE_KEY, USDT_WATCH_HOURS, Shop, ShopError, apply_discount, reminder_reason
@@ -81,6 +82,7 @@ MONITOR_TARGETS_KEY = "monitor_targets"  # settings: the last server list read f
 # what they download through each config, and how often the bot looks for reports that stopped coming.
 RELAY_MONITOR_EMAIL = "relay-monitor"
 RELAY_REPORT_KEY = "relay_last_report"  # settings: the last report, for /tunnels and the watchdog
+RELAY_TRAFFIC_KEY = "relay_traffic"  # settings: the relay's traffic allowance, see traffic.py
 RELAY_DOWNLOAD_BYTES = 300_000
 RELAY_MIN_SPEED = 50_000  # bytes per second
 RELAY_WATCH_SECONDS = 300
@@ -165,6 +167,7 @@ class SalesBot:
             "give": self.cmd_give,
             "servers": self.cmd_servers,
             "tunnels": self.cmd_tunnels,
+            "traffic": self.cmd_traffic,
         }
         for name, handler in staff_commands.items():
             app.add_handler(CommandHandler(name, self._staff_only(handler), filters=private))
@@ -1867,6 +1870,10 @@ class SalesBot:
         error = str(report.get("error") or "")[:500] or (None if checks else "the monitoring subscription has no configs")
         saved = {"at": int(time.time()), "checks": checks, "error": error}
         self.db.set_setting(RELAY_REPORT_KEY, json.dumps(saved, ensure_ascii=False))
+        try:
+            await self._relay_traffic(bot, report.get("net"))
+        except Exception:  # noqa: BLE001 - a fault here must not hide a broken path
+            log.exception("relay: could not count the traffic")
         if self._relay_stale_alerted:
             self._relay_stale_alerted = False
             await self._tell_admins(bot, T.RELAY_BACK, actor_id=0)
@@ -1914,4 +1921,62 @@ class SalesBot:
         elif not isinstance(last, dict):
             await message.reply_text(T.RELAY_NO_REPORT)
         else:
-            await message.reply_text(T.relay_status(last, int(time.time())), parse_mode=HTML)
+            now = int(time.time())
+            usage = traffic.usage(self._relay_traffic_state(), self.cfg.relay_traffic_both, now)
+            await message.reply_text(T.relay_status(last, now, usage), parse_mode=HTML)
+
+    # ---- the relay's traffic allowance ---------------------------------------
+    def _relay_traffic_state(self) -> dict:
+        state = self._setting_json(RELAY_TRAFFIC_KEY)
+        return state if isinstance(state, dict) else {}
+
+    async def _relay_traffic(self, bot: Bot, net: object) -> None:
+        """Count the traffic from the counters in the relay's report, and warn the admins before it runs out."""
+        if not isinstance(net, dict):
+            return  # an older check script: it sends no counters
+        try:
+            rx, tx = int(net["rx"]), int(net["tx"])
+        except (KeyError, TypeError, ValueError):
+            return
+        if not (0 <= rx < 2**63 and 0 <= tx < 2**63):
+            return
+        now = int(time.time())
+        state = traffic.add_counters(self._relay_traffic_state(), rx, tx, now)
+        usage = traffic.usage(state, self.cfg.relay_traffic_both, now)
+        level, soon, stale = None, False, False
+        if usage is not None:
+            state, level, soon, stale = traffic.due_alerts(state, usage, now)
+        self.db.set_setting(RELAY_TRAFFIC_KEY, json.dumps(state))
+        if level is not None:
+            await self._tell_admins(bot, T.relay_traffic_level(level, usage), actor_id=0)
+        elif soon:
+            await self._tell_admins(bot, T.relay_traffic_soon(usage), actor_id=0)
+        if stale:
+            await self._tell_admins(bot, T.relay_traffic_stale(usage, now), actor_id=0)
+
+    async def cmd_traffic(self, update: Update, context: Ctx) -> None:
+        """/traffic: the relay's traffic allowance. /traffic USED TOTAL (admins): the provider panel's numbers."""
+        message = update.effective_message
+        if not self.cfg.relay_secret:
+            await message.reply_text(T.RELAY_OFF)
+            return
+        now = int(time.time())
+        state = self._relay_traffic_state()
+        before = None
+        if context.args:
+            if not self.cfg.is_admin(update.effective_user.id):
+                await message.reply_text(T.RELAY_TRAFFIC_ADMIN_ONLY)
+                return
+            text = " ".join(context.args)
+            if text.strip().lower() in ("off", "خاموش"):
+                state = traffic.unsync(state)
+            else:
+                numbers = traffic.parse_numbers(text)
+                if numbers is None:
+                    await message.reply_text(T.RELAY_TRAFFIC_USAGE, parse_mode=HTML)
+                    return
+                before = traffic.usage(state, self.cfg.relay_traffic_both, now)
+                state = traffic.sync(state, *numbers, now)
+            self.db.set_setting(RELAY_TRAFFIC_KEY, json.dumps(state))
+        usage = traffic.usage(state, self.cfg.relay_traffic_both, now)
+        await message.reply_text(T.relay_traffic(usage, traffic.counting(state), now, before), parse_mode=HTML)

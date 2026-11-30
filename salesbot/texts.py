@@ -7,6 +7,8 @@ import sqlite3
 
 from .logic import ServiceStatus
 from .monitor import Probe
+from .traffic import GB as TRAFFIC_GB
+from .traffic import STALE_DAYS, Usage
 from .tron import tronscan_link, usdt_text
 from .utils import clock, fa, fmt_bytes, fmt_gb, jalali_date, toman
 
@@ -66,7 +68,8 @@ ADMIN_HELP = (
     "/stats  آمار فروش و کاربرها\n"
     "/pending  رسیدهای در انتظار تأیید\n"
     "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
-    "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n\n"
+    "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n"
+    "/traffic  ترافیک سرور ایرانی: چقدر مصرف شده و کی تموم می‌شه\n\n"
     "/plans  لیست پلن‌ها\n"
     "/addplan  عنوان | حجم (گیگ) | مدت (روز) | قیمت (تومان)\n"
     "مثال: <code>/addplan یک‌ماهه ۵۰ گیگ | 50 | 30 | 150000</code>\n"
@@ -95,6 +98,7 @@ REVIEWER_HELP = (
     "/pending  رسیدهای در انتظار تأیید\n"
     "/servers  وضعیت سرورها از داخل ایران (فیلتر شدن آی‌پی)\n"
     "/tunnels  آخرین گزارش مسیرهای سرور ایرانی\n"
+    "/traffic  ترافیک سرور ایرانی: چقدر مصرف شده و کی تموم می‌شه\n"
     "/user  آیدی عددی یا @یوزرنیم: اشتراک‌ها و سفارش‌های یه کاربر، با تمدید دستی\n"
     "/give  آیدی: ساخت اشتراک دستی با یکی از پلن‌ها\n"
     "/give  آیدی حجم روز: اشتراک دستی با حجم (گیگ) و مدت (روز) دلخواه\n"
@@ -567,6 +571,7 @@ REVIEWER_COMMANDS = [
     ("pending", "رسیدهای در انتظار تأیید"),
     ("servers", "وضعیت سرورها از داخل ایران"),
     ("tunnels", "مسیرهای سرور ایرانی"),
+    ("traffic", "ترافیک سرور ایرانی"),
     ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
     ("give", "ساخت اشتراک دستی"),
 ]
@@ -576,6 +581,7 @@ ADMIN_COMMANDS = [
     ("pending", "رسیدهای در انتظار تأیید"),
     ("servers", "وضعیت سرورها از داخل ایران"),
     ("tunnels", "مسیرهای سرور ایرانی"),
+    ("traffic", "ترافیک سرور ایرانی"),
     ("plans", "پلن‌ها و ویرایششون"),
     ("editplan", "ویرایش پلن"),
     ("addplan", "ساختن پلن"),
@@ -926,7 +932,7 @@ def relay_stale(minutes: int) -> str:
     )
 
 
-def relay_status(report: dict, now: int) -> str:
+def relay_status(report: dict, now: int, usage: Usage | None = None) -> str:
     at = int(report.get("at") or 0)
     lines = [
         "🛰 <b>مسیرهای سرور ایرانی</b>",
@@ -938,4 +944,105 @@ def relay_status(report: dict, now: int) -> str:
     for check in report.get("checks") or []:
         mark = "✅" if check.get("ok") else "❌"
         lines.append(f"{mark} <b>{html.escape(str(check.get('name')))}</b>: {html.escape(str(check.get('detail')))}")
+    if usage is not None:
+        lines += ["", f"📊 ترافیک: {_traffic_used(usage)}. جزئیات: /traffic"]
     return "\n".join(lines)
+
+
+# ---- the relay's traffic allowance -------------------------------------------------------------
+RELAY_TRAFFIC_USAGE = (
+    "دو عددی که پنل شرکت سرور ایرانی برای ترافیک نشون می‌ده رو بفرست: اول مصرف‌شده، بعد کل، هر دو به گیگ.\n"
+    "مثلاً اگه پنل نوشته <code>4.63 / 50 GB</code>، بفرست:\n"
+    "<code>/traffic 4.63 50</code>\n\n"
+    "خاموش کردن هشدار ترافیک: <code>/traffic off</code>"
+)
+RELAY_TRAFFIC_ADMIN_ONLY = "فقط مدیر می‌تونه عددهای ترافیک رو عوض کنه. برای دیدن وضعیت، /traffic رو بدون عدد بفرست."
+RELAY_TRAFFIC_NOT_COUNTING = (
+    "⚠️ سرور ایرانی هنوز مصرفش رو برای ربات نمی‌فرسته، پس این عدد جلو نمی‌ره. روی سرور اصلی "
+    "<code>bash install.sh relay</code> رو بزن و دستوری که می‌ده رو دوباره روی سرور ایرانی اجرا کن."
+)
+RELAY_TRAFFIC_ACTION = (
+    "اگه تموم بشه، ممکنه همه‌ی مشتری‌ها قطع بشن. از پنل شرکت سرور ایرانی ترافیک بخر و بعد دو عدد جدید پنل رو "
+    "به ربات بده: <code>/traffic مصرف‌شده کل</code>\n"
+    "اگه قبلاً خریدی یا دوره‌ی جدید شروع شده، فقط همون دو عدد رو بده."
+)
+
+
+def _gigs(size: float) -> str:
+    """Bytes as a number of GB, e.g. '۱۲.۴'."""
+    return fa(f"{size / TRAFFIC_GB:.1f}".rstrip("0").rstrip("."))
+
+
+def _traffic_used(usage: Usage) -> str:
+    return f"{_gigs(usage.used)} از {_gigs(usage.total)} گیگ ({fa(int(usage.percent))}٪)"
+
+
+def _traffic_days(days: float) -> str:
+    return "کمتر از یه روز" if days < 1 else f"حدود {fa(round(days))} روز"
+
+
+def _traffic_age(usage: Usage, now: int) -> str:
+    return fa(max(0, now - usage.synced_at) // 86400)
+
+
+def relay_traffic(usage: Usage | None, counting: bool, now: int, before: Usage | None = None) -> str:
+    """The answer to /traffic. `before` is the bot's own estimate just before the admin gave new numbers."""
+    lines = ["📊 <b>ترافیک سرور ایرانی</b>"]
+    if usage is None:
+        lines += ["ربات هنوز نمی‌دونه چقدر ترافیک داری.", "", RELAY_TRAFFIC_USAGE]
+        if not counting:
+            lines += ["", RELAY_TRAFFIC_NOT_COUNTING]
+        return "\n".join(lines)
+    lines += [f"مصرف‌شده: <b>{_traffic_used(usage)}</b>", f"مونده: {_gigs(usage.left)} گیگ"]
+    if usage.used >= usage.total:
+        lines.append("⛔️ طبق حساب ربات، ترافیک تموم شده.")
+    elif usage.days_left is not None:
+        lines.append(
+            f"با مصرف این چند روز (روزی حدود {_gigs(usage.per_day)} گیگ)، {_traffic_days(usage.days_left)} دیگه تموم می‌شه."
+        )
+    elif usage.per_day is None and counting:
+        lines.append("برای حساب کردن سرعت مصرف هنوز زوده. چند ساعت دیگه دوباره ببین.")
+    lines.append(f"آخرین عددهای پنل شرکت: {jalali_date(usage.synced_at * 1000)} ساعت {clock(usage.synced_at * 1000)}")
+    if before is not None:
+        lines.append(f"حساب خود ربات تا قبل از این عددها: {_gigs(before.used)} گیگ")
+    lines.append("")
+    if not counting:
+        lines += [RELAY_TRAFFIC_NOT_COUNTING, ""]
+    if usage.stale(now):
+        lines += [
+            f"⚠️ این عددها {_traffic_age(usage, now)} روز پیش داده شدن. بسته‌ای که اون موقع خریدی ممکنه تموم یا منقضی شده "
+            "باشه. پنل شرکت رو نگاه کن و دو عدد تازه رو بده.",
+            "",
+        ]
+    lines.append(
+        "ℹ️ ربات این عدد رو از روی شمارنده‌ی خود سرور ایرانی حساب می‌کنه و از خرید ترافیک یا شروع دوره‌ی جدید خبر نداره. "
+        "هر وقت ترافیک خریدی یا دوره عوض شد، دو عدد پنل رو دوباره بده: <code>/traffic مصرف‌شده کل</code>"
+    )
+    return "\n".join(lines)
+
+
+def relay_traffic_level(level: int, usage: Usage) -> str:
+    if level >= 100:
+        lines = ["🚨 <b>طبق حساب ربات، ترافیک سرور ایرانی تموم شده</b>"]
+    else:
+        lines = [f"⚠️ <b>ترافیک سرور ایرانی به {fa(level)}٪ رسید</b>"]
+    lines.append(f"مصرف‌شده: {_gigs(usage.used)} از {_gigs(usage.total)} گیگ")
+    if level < 100 and usage.days_left is not None:
+        lines.append(f"با مصرف این چند روز، {_traffic_days(usage.days_left)} دیگه تموم می‌شه.")
+    return "\n".join(lines + ["", RELAY_TRAFFIC_ACTION])
+
+
+def relay_traffic_stale(usage: Usage, now: int) -> str:
+    return (
+        f"⏰ <b>عددهای ترافیک سرور ایرانی {_traffic_age(usage, now)} روز پیش داده شدن</b>\n"
+        "بسته‌های ترافیک معمولاً یه ماه اعتبار دارن. اگه بسته‌ای که اون موقع داشتی منقضی بشه، ترافیک واقعی از حساب ربات "
+        f"({_traffic_used(usage)}) کمتر می‌شه و ربات دیر خبر می‌ده.\n\n"
+        "پنل شرکت سرور ایرانی رو نگاه کن، اگه لازمه ترافیک بخر، و دو عدد تازه رو بده: <code>/traffic مصرف‌شده کل</code>"
+    )
+
+
+def relay_traffic_soon(usage: Usage) -> str:
+    return (
+        f"⚠️ <b>ترافیک سرور ایرانی {_traffic_days(usage.days_left)} دیگه تموم می‌شه</b>\n"
+        f"مصرف‌شده: {_traffic_used(usage)}، با مصرف روزی حدود {_gigs(usage.per_day)} گیگ.\n\n" + RELAY_TRAFFIC_ACTION
+    )

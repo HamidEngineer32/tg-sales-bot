@@ -72,6 +72,9 @@ class Config:
     # The relay's traffic allowance (/traffic): True if its provider bills traffic in and out added together,
     # False if it bills one direction.
     relay_traffic_both: bool = False
+    # Remind a customer once of an order left unfinished for this many minutes (a plan chosen or the card
+    # number shown, and no receipt). 0 = off.
+    order_reminder_minutes: int = 60
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -139,6 +142,9 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         relay_stale_minutes = int(get("RELAY_STALE_MINUTES", "30"))
         if not 15 <= relay_stale_minutes <= 1440:
             raise ConfigError("RELAY_STALE_MINUTES must be between 15 and 1440")
+        order_reminder_minutes = int(get("ORDER_REMINDER_MINUTES", "60"))
+        if order_reminder_minutes != 0 and not 15 <= order_reminder_minutes <= 720:
+            raise ConfigError("ORDER_REMINDER_MINUTES must be between 15 and 720 (0 = off)")
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
     if not 0 <= webapp_port <= 65535:
@@ -193,6 +199,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             relay_secret=relay_secret,
             relay_stale_minutes=relay_stale_minutes,
             relay_traffic_both=relay_traffic_count == "both",
+            order_reminder_minutes=order_reminder_minutes,
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

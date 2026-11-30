@@ -90,6 +90,7 @@ ADMIN_HELP = (
     "/adlink  اسم: لینک جدا برای یه تبلیغ\n"
     "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
     "/usdtrate  قیمت هر تتر به تومان، برای پرداخت با تتر (۰ = خاموش)\n"
+    "/trialoffer  درصد [ساعت]: کد تخفیف اولین خرید برای کسی که اکانت تستش داره تموم می‌شه (۰ = خاموش)\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -269,6 +270,79 @@ def renewal_offer(code: sqlite3.Row) -> str:
     return (
         f"\n\n🎁 اگه {until}تمدید کنی، {fa(code['percent'])}٪ تخفیف داری. "
         "دکمه‌ی زیر رو بزن؛ تخفیف خودکار روی سفارشت اعمال می‌شه."
+    )
+
+
+# ---- follow-ups: ending trials and unfinished orders ---------------------------------------------
+BTN_SHOW_CARD = "💳 شماره کارت"
+TRIAL_OFFER_USAGE = (
+    "فرمت درست: <code>/trialoffer درصد [مهلت به ساعت]</code>\n"
+    "مثلاً <code>/trialoffer 20 24</code> یعنی ۲۰٪ تخفیف اولین خرید، با ۲۴ ساعت مهلت. "
+    "<code>/trialoffer 0</code> خاموشش می‌کنه."
+)
+
+
+def trial_offer(reason: str, code: sqlite3.Row) -> str:
+    """To a customer whose free trial is 'ending' or has 'ended', with their first-purchase code."""
+    head = "⏳ <b>اکانت تستت داره تموم می‌شه</b>" if reason == "ending" else "⌛️ <b>اکانت تستت تموم شد</b>"
+    until = f"تا {jalali_date(code['expires_at'] * 1000)} ساعت {clock(code['expires_at'] * 1000)}"
+    return (
+        f"{head}\n\n"
+        f"اگه از سرعت و کیفیتش راضی بودی، {until} می‌تونی اولین اشتراکت رو با "
+        f"<b>{fa(code['percent'])}٪ تخفیف</b> بخری.\n\n"
+        "یکی از پلن‌های زیر رو انتخاب کن. تخفیف خودکار روی سفارشت اعمال می‌شه. 👇"
+    )
+
+
+def trial_unused(reason: str) -> str:
+    """To a customer who took a free trial and never connected with it."""
+    if reason == "ending":
+        head = "👋 هنوز با اکانت تستت وصل نشدی و چند ساعت دیگه مهلتش تموم می‌شه."
+        tail = "اگه جایی گیر کردی، به پشتیبانی پیام بده: /support"
+    else:
+        head = "👋 مهلت اکانت تستت تموم شد و باهاش وصل نشدی."
+        tail = "اگه هنوز می‌خوای امتحانش کنی یا جایی گیر کردی، به پشتیبانی پیام بده: /support"
+    return f"{head}\n\nراهنمای وصل شدن: /help\n{tail}"
+
+
+def plan_button_discounted(plan: sqlite3.Row, final_price: int) -> str:
+    return f"🏷 {plan['title']} | {toman(final_price)} تومان"
+
+
+def trial_offer_status(percent: int, hours: int, made: int, used: int) -> str:
+    if percent <= 0:
+        lines = [
+            "🎁 پیگیری اکانت تست <b>خاموشه</b>.",
+            "برای روشن کردن: <code>/trialoffer 20 24</code> (۲۰٪ تخفیف اولین خرید، با ۲۴ ساعت مهلت)",
+        ]
+    else:
+        lines = [
+            f"🎁 پیگیری اکانت تست <b>روشنه</b>: {fa(percent)}٪ تخفیف اولین خرید، با {fa(hours)} ساعت مهلت.",
+            "",
+            "وقتی اکانت تست کسی داره تموم می‌شه یا تموم شده و هنوز چیزی نخریده، ربات یه بار براش پیام می‌فرسته. "
+            "تخفیف خودکار روی اولین سفارشش اعمال می‌شه.",
+        ]
+    if made:
+        lines += ["", f"تا حالا برای {fa(made)} نفر فرستاده شده و {fa(used)} نفر باهاش خریدن."]
+    lines += ["", "تغییر: <code>/trialoffer درصد ساعت</code> | خاموش کردن: <code>/trialoffer 0</code>"]
+    return "\n".join(lines)
+
+
+def order_reminder_draft(order: sqlite3.Row, plan: sqlite3.Row, devices: int = 0) -> str:
+    return (
+        "🛒 <b>سفارشت نیمه‌کاره مونده</b>\n\n"
+        + order_summary(order, plan, devices)
+        + "\n\nاگه هنوز می‌خوایش، با دکمه‌های زیر ادامه بده."
+    )
+
+
+def order_reminder_receipt(order: sqlite3.Row, plan: sqlite3.Row) -> str:
+    return (
+        f"🧾 <b>سفارش #{fa(order['id'])} هنوز منتظر رسیده</b>\n"
+        f"📦 {html.escape(plan['title'])} | {toman(order['final_price'])} تومان\n\n"
+        "اگه واریز کردی، عکس رسید رو همین‌جا بفرست تا اشتراکت ساخته بشه.\n"
+        "اگه هنوز واریز نکردی، با دکمه‌ی زیر شماره کارت رو دوباره ببین.\n"
+        "اگه توی پرداخت مشکلی داشتی، به پشتیبانی پیام بده: /support"
     )
 
 
@@ -594,6 +668,7 @@ ADMIN_COMMANDS = [
     ("ads", "نتیجه‌ی لینک‌های تبلیغ"),
     ("adlink", "ساختن لینک برای یه تبلیغ"),
     ("usdtrate", "نرخ تتر برای پرداخت با تتر"),
+    ("trialoffer", "تخفیف اولین خرید بعد از اکانت تست"),
     ("inbounds", "ورودی‌های پنل"),
 ]
 

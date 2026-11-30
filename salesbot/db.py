@@ -46,7 +46,9 @@ CREATE TABLE IF NOT EXISTS orders (
     pay_method      TEXT,                       -- 'card' or 'usdt': the payment button pressed last
     usdt_amount     INTEGER,                    -- the order's unique USDT amount, in micro-USDT
     usdt_at         INTEGER,                    -- when that amount was given (unix seconds)
-    usdt_tx         TEXT                        -- the TRON transaction that paid it
+    usdt_tx         TEXT,                       -- the TRON transaction that paid it
+    reminded_at     INTEGER                     -- when the customer was reminded of it, left unfinished
+                                                -- (0 = looked at and not reminded, NULL = not looked at yet)
 );
 CREATE TABLE IF NOT EXISTS services (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +134,7 @@ class DB:
             ("orders", "usdt_amount", "INTEGER"),
             ("orders", "usdt_at", "INTEGER"),
             ("orders", "usdt_tx", "TEXT"),
+            ("orders", "reminded_at", "INTEGER"),
         )
         for table, column, kind in added:
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -368,6 +371,45 @@ class DB:
             "UPDATE usdt_transfers SET order_id = ? WHERE id = ? AND order_id IS NULL", (order_id, transfer_id)
         ).rowcount == 1
 
+    def orders_to_remind(self, created_from: int, created_until: int) -> list[sqlite3.Row]:
+        """Orders left unfinished: a plan was chosen, or the card number shown, and nothing came after.
+        USDT orders are not among them: they get a message of their own when their time runs out."""
+        return self._all(
+            "SELECT * FROM orders WHERE status IN ('draft', 'awaiting_receipt') AND reminded_at IS NULL"
+            " AND kind IN ('new', 'renew') AND COALESCE(pay_method, '') != 'usdt'"
+            " AND created_at BETWEEN ? AND ? ORDER BY id",
+            (created_from, created_until),
+        )
+
+    def set_order_reminded(self, order_id: int, sent: bool) -> None:
+        self._run("UPDATE orders SET reminded_at = ? WHERE id = ?", (_now() if sent else 0, order_id))
+
+    def order_reminded_since(self, tg_id: int, since: int) -> bool:
+        return self._one("SELECT 1 FROM orders WHERE tg_id = ? AND reminded_at > ? LIMIT 1", (tg_id, since)) is not None
+
+    def has_later_order(self, tg_id: int, order_id: int) -> bool:
+        return self._one("SELECT 1 FROM orders WHERE tg_id = ? AND id > ? LIMIT 1", (tg_id, order_id)) is not None
+
+    def is_customer(self, tg_id: int) -> bool:
+        """Past the trial: has a subscription (bought, or given by the staff), or a receipt waiting for the staff."""
+        return (
+            self._one(
+                "SELECT 1 FROM orders WHERE tg_id = ? AND status IN ('approved', 'pending', 'processing') LIMIT 1",
+                (tg_id,),
+            )
+            is not None
+        )
+
+    def paying_since(self, tg_id: int, since: int) -> bool:
+        """Was shown the card number or the USDT amount since `since` and has not sent a receipt yet."""
+        return (
+            self._one(
+                "SELECT 1 FROM orders WHERE tg_id = ? AND status = 'awaiting_receipt' AND created_at >= ? LIMIT 1",
+                (tg_id, since),
+            )
+            is not None
+        )
+
     def pending_orders(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM orders WHERE status = 'pending' ORDER BY id")
 
@@ -399,6 +441,13 @@ class DB:
 
     def active_services(self) -> list[sqlite3.Row]:
         return self._all("SELECT * FROM services WHERE active = 1 ORDER BY id")
+
+    def trials_to_follow_up(self, created_from: int) -> list[sqlite3.Row]:
+        """Trials made since `created_from` whose owner has not had the follow-up message yet."""
+        return self._all(
+            "SELECT * FROM services WHERE is_trial = 1 AND active = 1 AND reminded_at = 0 AND created_at >= ? ORDER BY id",
+            (created_from,),
+        )
 
     def deactivate_service(self, service_id: int) -> None:
         self._run("UPDATE services SET active = 0 WHERE id = ?", (service_id,))
@@ -445,13 +494,28 @@ class DB:
         if cur.rowcount == 1:
             self._run("UPDATE discount_codes SET used = used + 1 WHERE code = ?", (code.upper(),))
 
+    def _personal_code(self, tg_id: int, prefix: str) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM discount_codes WHERE owner_id = ? AND code LIKE ? AND active = 1 AND used < max_uses"
+            " AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
+            (tg_id, prefix + "%", _now()),
+        )
+
     def renewal_code(self, tg_id: int) -> sqlite3.Row | None:
         """The user's unused, unexpired renewal discount code (personal codes starting with T)."""
-        return self._one(
-            "SELECT * FROM discount_codes WHERE owner_id = ? AND code LIKE 'T%' AND active = 1 AND used < max_uses"
-            " AND (expires_at IS NULL OR expires_at > ?) ORDER BY created_at DESC LIMIT 1",
-            (tg_id, _now()),
+        return self._personal_code(tg_id, "T")
+
+    def welcome_code(self, tg_id: int) -> sqlite3.Row | None:
+        """The user's unused, unexpired first-purchase discount code (personal codes starting with W)."""
+        return self._personal_code(tg_id, "W")
+
+    def welcome_code_stats(self) -> tuple[int, int]:
+        """(first-purchase codes given, how many of them were used)."""
+        row = self._one(
+            "SELECT COUNT(*) AS made, COALESCE(SUM(used > 0), 0) AS used FROM discount_codes"
+            " WHERE owner_id IS NOT NULL AND code LIKE 'W%'"
         )
+        return row["made"], row["used"]
 
     def user_reward_codes(self, tg_id: int) -> list[sqlite3.Row]:
         return self._all(

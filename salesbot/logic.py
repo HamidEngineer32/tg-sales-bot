@@ -3,6 +3,7 @@ and the amounts of USDT payments."""
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import sqlite3
@@ -19,6 +20,14 @@ log = logging.getLogger(__name__)
 
 REFERRAL_CODE_DAYS = 60
 RENEWAL_CODE_PREFIX = "T"  # referral rewards start with R, so the two never mix
+WELCOME_CODE_PREFIX = "W"  # first-purchase codes, offered when a free trial ends
+
+# The follow-up of a free trial: a first-purchase discount set by the admins with /trialoffer (0 = off).
+# It goes out a little before the trial is over, while the customer can still reach Telegram through it.
+TRIAL_OFFER_KEY = "trial_offer"  # settings key: {"percent": 20, "hours": 24}
+TRIAL_OFFER_HOURS = 24  # how long the code is good for, unless set otherwise
+TRIAL_ENDING_HOURS = 3  # "ending": this long before its time is up,
+TRIAL_ENDING_LEFT = 0.2  # or with this share of its traffic left
 
 # USDT payments: the customer has USDT_MINUTES to pay the order's amount. A payment that arrives later,
 # up to USDT_WATCH_HOURS after the amount was given, is still matched to the order, so the amount stays
@@ -94,6 +103,17 @@ def compute_status(traffic: dict, now: int) -> ServiceStatus:
         days_left=days_left,
         delayed_days=delayed_days,
     )
+
+
+def trial_followup_reason(status: ServiceStatus, now: int) -> str | None:
+    """'ended' or 'ending' when it is time to follow a trial up, else None. `now` in milliseconds."""
+    if not status.active:
+        return "ended"
+    if status.expiry > 0 and status.expiry - now <= TRIAL_ENDING_HOURS * 3_600_000:
+        return "ending"
+    if status.total > 0 and (status.remaining or 0) <= status.total * TRIAL_ENDING_LEFT:
+        return "ending"
+    return None
 
 
 def reminder_reason(status: ServiceStatus, reminded_at: int, now_s: int) -> str | None:
@@ -319,6 +339,34 @@ class Shop:
             if self.db.add_code(code, self.cfg.renew_discount, max_uses=1, expires_at=expires, owner_id=tg_id):
                 return self.db.get_code(code)
         log.error("could not create a unique renewal code for %s", tg_id)
+        return None
+
+    def trial_offer(self) -> tuple[int, int]:
+        """(percent, hours): the first-purchase discount offered when a trial ends. 0 percent = no follow-up."""
+        row = self.db.get_setting(TRIAL_OFFER_KEY)
+        try:
+            saved = json.loads(row["value"]) if row is not None else {}
+            return int(saved.get("percent", 0)), int(saved.get("hours", TRIAL_OFFER_HOURS))
+        except (ValueError, TypeError, AttributeError):
+            return 0, TRIAL_OFFER_HOURS
+
+    def set_trial_offer(self, percent: int, hours: int) -> None:
+        self.db.set_setting(TRIAL_OFFER_KEY, json.dumps({"percent": percent, "hours": hours}))
+
+    def welcome_offer(self, tg_id: int) -> sqlite3.Row | None:
+        """The user's personal one-time discount for a first purchase, reusing one still valid."""
+        percent, hours = self.trial_offer()
+        if percent <= 0:
+            return None
+        existing = self.db.welcome_code(tg_id)
+        if existing is not None:
+            return existing
+        expires = int(time.time()) + hours * 3600
+        for _ in range(5):
+            code = random_code(WELCOME_CODE_PREFIX, 7)
+            if self.db.add_code(code, percent, max_uses=1, expires_at=expires, owner_id=tg_id):
+                return self.db.get_code(code)
+        log.error("could not create a unique first-purchase code for %s", tg_id)
         return None
 
     def reward_referrer(self, tg_id: int) -> tuple[int, str] | None:

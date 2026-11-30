@@ -39,7 +39,16 @@ from . import texts as T
 from . import traffic
 from .config import Config
 from .db import DB
-from .logic import USDT_MINUTES, USDT_RATE_KEY, USDT_WATCH_HOURS, Shop, ShopError, apply_discount, reminder_reason
+from .logic import (
+    USDT_MINUTES,
+    USDT_RATE_KEY,
+    USDT_WATCH_HOURS,
+    Shop,
+    ShopError,
+    apply_discount,
+    reminder_reason,
+    trial_followup_reason,
+)
 from .monitor import Endpoint, Monitor, MonitorError, Watcher, parse_target
 from .panel import Panel, PanelError
 from .tron import Transfer, Tron, TronError, usdt_for_toman
@@ -83,6 +92,12 @@ MONITOR_TARGETS_KEY = "monitor_targets"  # settings: the last server list read f
 RELAY_MONITOR_EMAIL = "relay-monitor"
 RELAY_REPORT_KEY = "relay_last_report"  # settings: the last report, for /tunnels and the watchdog
 RELAY_TRAFFIC_KEY = "relay_traffic"  # settings: the relay's traffic allowance, see traffic.py
+# Follow-ups: ending trials (/trialoffer) and unfinished orders (ORDER_REMINDER_MINUTES)
+FOLLOWUP_EVERY = 600  # seconds between looks
+TRIAL_FOLLOWUP_DAYS = 14  # a trial made longer ago than this is not followed up any more
+ORDER_REMINDER_MAX_HOURS = 12  # an unfinished order older than this is not worth a reminder
+ORDER_REMINDER_REST_HOURS = 24  # a customer gets one such reminder in this long, however many orders they leave
+PAYING_HOURS = 2  # no discount offer this long after the card number was shown: the full price may be on its way
 RELAY_DOWNLOAD_BYTES = 300_000
 RELAY_MIN_SPEED = 50_000  # bytes per second
 RELAY_WATCH_SECONDS = 300
@@ -186,6 +201,7 @@ class SalesBot:
             "adlink": self.cmd_adlink,
             "ads": self.cmd_ads,
             "usdtrate": self.cmd_usdtrate,
+            "trialoffer": self.cmd_trialoffer,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -203,6 +219,7 @@ class SalesBot:
 
     async def _post_init(self, app: Application) -> None:
         self._tasks.append(asyncio.create_task(self._reminder_loop(app)))
+        self._tasks.append(asyncio.create_task(self._followup_loop(app)))
         if self.cfg.backup_hours > 0:
             self._tasks.append(asyncio.create_task(self._backup_loop(app)))
         if self.monitor is not None:
@@ -627,11 +644,13 @@ class SalesBot:
             user_id, plan_id, kind, int(plan["price"]), service_id, gb=float(plan["gb"]), days=int(plan["days"])
         )
         order = self.db.get_order(order_id)
-        return self._apply_renewal_code(order) if kind == "renew" else order
+        return self._apply_personal_code(order)
 
-    def _apply_renewal_code(self, order: sqlite3.Row) -> sqlite3.Row:
-        """Put the user's renewal discount (from an expiry reminder) on a renewal order by itself."""
-        code = self.db.renewal_code(order["tg_id"])
+    def _apply_personal_code(self, order: sqlite3.Row) -> sqlite3.Row:
+        """Put the user's own discount on the order by itself: the renewal discount (from an expiry
+        reminder) on a renewal, the first-purchase discount (from a trial's follow-up) on a new subscription."""
+        user_id = order["tg_id"]
+        code = self.db.renewal_code(user_id) if order["kind"] == "renew" else self.db.welcome_code(user_id)
         if code is None:
             return order
         try:
@@ -1544,6 +1563,118 @@ class SalesBot:
                 log.info("reminder to %s failed: %s", service["tg_id"], exc)
             self.db.set_reminded(service["id"])
             await asyncio.sleep(0.1)
+
+    # ---- follow-ups: ending trials and unfinished orders --------------------
+    async def _followup_loop(self, app: Application) -> None:
+        await asyncio.sleep(90)
+        while True:
+            for job in (self._follow_up_trials, self._remind_orders):
+                try:
+                    await job(app.bot)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("follow-up run failed")
+            await asyncio.sleep(FOLLOWUP_EVERY)
+
+    async def _follow_up_trials(self, bot: Bot) -> None:
+        """Offer the first-purchase discount (/trialoffer) to customers whose free trial is ending or over.
+
+        It goes out a little before the end where it can: once the trial stops, a customer in Iran may
+        not reach Telegram to see it. Each trial is followed up once."""
+        percent, _ = self.shop.trial_offer()
+        plans = self.db.list_plans()
+        if percent <= 0 or not plans:
+            return
+        now = int(time.time())
+        for service in self.db.trials_to_follow_up(now - TRIAL_FOLLOWUP_DAYS * 86400):
+            user_id = service["tg_id"]
+            try:
+                status = await self.shop.status(service)
+            except PanelError as exc:
+                log.info("trial follow-up: status of %s failed: %s", service["email"], exc)
+                continue
+            reason = trial_followup_reason(status, now * 1000)
+            if reason is None:
+                continue
+            if self.db.is_customer(user_id):
+                self.db.set_reminded(service["id"])  # bought already, or was given a subscription
+                continue
+            if self.db.paying_since(user_id, now - PAYING_HOURS * 3600):
+                continue  # looked at later: the full price may be on its way right now
+            if status.used <= 0:
+                text, markup = T.trial_unused(reason), None
+            else:
+                code = self.shop.welcome_offer(user_id)
+                if code is None:
+                    continue
+                text = T.trial_offer(reason, code)
+                markup = inline(
+                    [
+                        [(T.plan_button_discounted(p, apply_discount(int(p["price"]), int(code["percent"]))), f"buy:{p['id']}")]
+                        for p in plans
+                    ]
+                )
+            try:
+                await bot.send_message(user_id, text, parse_mode=HTML, reply_markup=markup)
+            except Forbidden:
+                self.db.mark_blocked(user_id)
+            except TelegramError as exc:
+                log.info("trial follow-up to %s failed: %s", user_id, exc)
+            self.db.set_reminded(service["id"])
+            await asyncio.sleep(0.1)
+
+    async def _remind_orders(self, bot: Bot) -> None:
+        """Remind customers of an order they left unfinished (ORDER_REMINDER_MINUTES): once an order,
+        of the latest one only, and not more than once a day."""
+        minutes = self.cfg.order_reminder_minutes
+        if minutes <= 0:
+            return
+        now = int(time.time())
+        for order in self.db.orders_to_remind(now - ORDER_REMINDER_MAX_HOURS * 3600, now - minutes * 60):
+            user_id = order["tg_id"]
+            plan = self.db.get_plan(order["plan_id"])
+            skip = (
+                plan is None
+                or not plan["active"]
+                or self.db.has_later_order(user_id, order["id"])  # that one is the one to remind of
+                or self.db.order_reminded_since(user_id, now - ORDER_REMINDER_REST_HOURS * 3600)
+            )
+            self.db.set_order_reminded(order["id"], sent=not skip)
+            if skip:
+                continue
+            if order["status"] == "draft":
+                if not order["discount_code"]:
+                    order = self._apply_personal_code(order)  # a discount offered since the plan was chosen
+                text = T.order_reminder_draft(order, plan, self.cfg.ip_limit)
+                markup = self._order_buttons(order)
+            else:
+                text = T.order_reminder_receipt(order, plan)
+                markup = inline([[(T.BTN_SHOW_CARD, f"pay:{order['id']}"), ("❌ انصراف", f"cancel:{order['id']}")]])
+            try:
+                await bot.send_message(order["tg_id"], text, parse_mode=HTML, reply_markup=markup)
+            except Forbidden:
+                self.db.mark_blocked(order["tg_id"])
+            except TelegramError as exc:
+                log.info("order reminder to %s failed: %s", order["tg_id"], exc)
+            await asyncio.sleep(0.1)
+
+    async def cmd_trialoffer(self, update: Update, context: Ctx) -> None:
+        """/trialoffer [PERCENT [HOURS]]: the first-purchase discount sent when a free trial ends. 0 = off."""
+        message = update.effective_message
+        if context.args:
+            numbers = [en_digits(arg) for arg in context.args]
+            if len(numbers) > 2 or not all(n.isascii() and n.isdigit() and len(n) <= 4 for n in numbers):
+                await message.reply_text(T.TRIAL_OFFER_USAGE, parse_mode=HTML)
+                return
+            percent = int(numbers[0])
+            hours = int(numbers[1]) if len(numbers) == 2 else self.shop.trial_offer()[1]
+            if not (0 <= percent <= 90 and 1 <= hours <= 720):
+                await message.reply_text(T.TRIAL_OFFER_USAGE, parse_mode=HTML)
+                return
+            self.shop.set_trial_offer(percent, hours)
+        percent, hours = self.shop.trial_offer()
+        await message.reply_text(T.trial_offer_status(percent, hours, *self.db.welcome_code_stats()), parse_mode=HTML)
 
     # ---- USDT payments -----------------------------------------------------
     async def cmd_usdtrate(self, update: Update, context: Ctx) -> None:

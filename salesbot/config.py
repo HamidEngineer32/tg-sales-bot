@@ -11,6 +11,11 @@ from .monitor import parse_target
 from .tron import is_tron_address
 
 
+# A wallet top-up, in Toman: the least and the most a customer can add at once
+WALLET_MIN = 10_000
+WALLET_MAX = 100_000_000
+
+
 class ConfigError(Exception):
     pass
 
@@ -75,6 +80,9 @@ class Config:
     # Remind a customer once of an order left unfinished for this many minutes (a plan chosen or the card
     # number shown, and no receipt). 0 = off.
     order_reminder_minutes: int = 60
+    # The wallet: customers top it up (card or USDT) and pay for subscriptions from it at once.
+    wallet_enabled: bool = True
+    wallet_topups: tuple[int, ...] = (100_000, 200_000, 500_000, 1_000_000)  # the amounts offered, in Toman
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -145,6 +153,11 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         order_reminder_minutes = int(get("ORDER_REMINDER_MINUTES", "60"))
         if order_reminder_minutes != 0 and not 15 <= order_reminder_minutes <= 720:
             raise ConfigError("ORDER_REMINDER_MINUTES must be between 15 and 720 (0 = off)")
+        wallet_topups = tuple(
+            int(amount) for amount in get("WALLET_TOPUPS", "100000,200000,500000,1000000").replace(" ", "").split(",") if amount
+        )
+        if not 1 <= len(wallet_topups) <= 6 or not all(WALLET_MIN <= amount <= WALLET_MAX for amount in wallet_topups):
+            raise ConfigError(f"WALLET_TOPUPS must be 1 to 6 amounts in Toman, each from {WALLET_MIN} to {WALLET_MAX}")
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
     if not 0 <= webapp_port <= 65535:
@@ -200,6 +213,8 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             relay_stale_minutes=relay_stale_minutes,
             relay_traffic_both=relay_traffic_count == "both",
             order_reminder_minutes=order_reminder_minutes,
+            wallet_enabled=_bool(get("WALLET_ENABLED", "true")),
+            wallet_topups=wallet_topups,
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

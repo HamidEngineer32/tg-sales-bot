@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import sqlite3
 
+from .config import WALLET_MAX, WALLET_MIN
 from .logic import ServiceStatus
 from .monitor import Probe
 from .traffic import GB as TRAFFIC_GB
@@ -20,6 +21,7 @@ BTN_REF = "👥 معرفی دوستان"
 BTN_GUIDE = "📚 آموزش اتصال"
 BTN_SUPPORT = "💬 پشتیبانی"
 BTN_ADMIN = "⚙️ مدیریت"
+BTN_WALLET = "👛 کیف پول"
 # Mini App: the button next to the message box, and the button under subscription messages
 MENU_BUTTON = "Open"
 BTN_OPEN_APP = "📱 باز کردن اپ"
@@ -36,6 +38,10 @@ ASK_CODE = "🏷 کد تخفیفت رو بفرست:"
 RECEIPT_RECEIVED = (
     "✅ رسیدت رسید.\n"
     "بعد از بررسی، اشتراکت همین‌جا برات فرستاده می‌شه. معمولاً زیاد طول نمی‌کشه."
+)
+RECEIPT_RECEIVED_TOPUP = (
+    "✅ رسیدت رسید.\n"
+    "بعد از بررسی، کیف پولت شارژ می‌شه و همین‌جا بهت خبر می‌دیم. معمولاً زیاد طول نمی‌کشه."
 )
 RECEIPT_ALREADY = "رسید این سفارش قبلاً فرستاده شده و منتظر بررسیه."
 NO_ORDER_FOR_RECEIPT = "برای خرید، اول از «🛒 خرید اشتراک» یه پلن انتخاب کن و دکمه‌ی پرداخت رو بزن، بعد رسید رو بفرست."
@@ -91,6 +97,7 @@ ADMIN_HELP = (
     "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
     "/usdtrate  قیمت هر تتر به تومان، برای پرداخت با تتر (۰ = خاموش)\n"
     "/trialoffer  درصد [ساعت]: کد تخفیف اولین خرید برای کسی که اکانت تستش داره تموم می‌شه (۰ = خاموش)\n"
+    "/wallet  آیدی [+مبلغ یا -مبلغ] [توضیح]: دیدن کیف پول یه مشتری، یا شارژ و کم کردنش به‌صورت دستی\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -273,6 +280,118 @@ def renewal_offer(code: sqlite3.Row) -> str:
     )
 
 
+# ---- the wallet -----------------------------------------------------------------------------------
+WALLET_OFF = "کیف پول فعلاً فعال نیست."
+WALLET_SHORT = "موجودی کیف پولت برای این سفارش کافی نیست."
+BTN_TOPUP_CUSTOM = "✏️ مبلغ دلخواه"
+BTN_WALLET_PAY = "👛 پرداخت از کیف پول"
+ASK_TOPUP = "مبلغی که می‌خوای شارژ کنی رو به تومان بفرست، مثلاً <code>250000</code>\nبرای انصراف: /cancel"
+TOPUP_LIMITS = (
+    f"مبلغ شارژ باید یه عدد بین {toman(WALLET_MIN)} و {toman(WALLET_MAX)} تومان باشه. "
+    "دوباره بفرستش، یا /cancel رو بزن."
+)
+WALLET_STAFF_USAGE = (
+    "فرمت درست:\n"
+    "<code>/wallet آیدی</code>  دیدن کیف پول یه مشتری\n"
+    "<code>/wallet آیدی +50000 توضیح</code>  شارژ دستی\n"
+    "<code>/wallet آیدی -50000 توضیح</code>  کم کردن\n\n"
+    "آیدی یعنی آیدی عددی یا @یوزرنیم. مبلغ به تومانه و علامت + یا - لازمه."
+)
+WALLET_STAFF_SHORT = "کیف پول این مشتری این‌قدر موجودی نداره."
+WALLET_NO_USER = "کاربری با این مشخصات پیدا نشد. باید قبلاً ربات رو استارت کرده باشه."
+
+
+def topup_button(amount: int) -> str:
+    return f"{toman(amount)} تومان"
+
+
+def _wallet_entry(entry: sqlite3.Row) -> str:
+    sign = "➕" if entry["amount"] > 0 else "➖"
+    label = {
+        "topup": "شارژ",
+        "payment": f"سفارش #{fa(entry['order_id'])}",
+        "refund": f"برگشت سفارش #{fa(entry['order_id'])}",
+        "staff": "پشتیبانی" + (f" ({html.escape(entry['note'])})" if entry["note"] else ""),
+    }.get(entry["kind"], entry["kind"])
+    return f"{sign} {toman(abs(entry['amount']))} تومان | {label} | {jalali_date(entry['created_at'] * 1000)}"
+
+
+def wallet_info(balance: int, entries: list[sqlite3.Row]) -> str:
+    lines = [
+        "👛 <b>کیف پول</b>",
+        f"موجودی: <b>{toman(balance)} تومان</b>",
+        "",
+        "با موجودی کیف پول، خرید و تمدید همون لحظه انجام می‌شه و منتظر تأیید رسید نمی‌مونی.",
+    ]
+    if entries:
+        lines += ["", "<b>آخرین تراکنش‌ها:</b>", *(_wallet_entry(e) for e in entries)]
+    lines += ["", "برای شارژ، یکی از مبلغ‌های زیر رو انتخاب کن. 👇"]
+    return "\n".join(lines)
+
+
+def topup_summary(order: sqlite3.Row) -> str:
+    return (
+        f"👛 شارژ کیف پول | سفارش #{fa(order['id'])}\n\n"
+        f"💰 مبلغ: <b>{toman(order['final_price'])} تومان</b>\n\n"
+        "روش پرداخت رو انتخاب کن."
+    )
+
+
+def topup_done(amount: int, balance: int) -> str:
+    return (
+        f"✅ کیف پولت <b>{toman(amount)} تومان</b> شارژ شد.\n"
+        f"👛 موجودی: <b>{toman(balance)} تومان</b>\n\n"
+        "از این به بعد موقع خرید یا تمدید، دکمه‌ی «👛 پرداخت از کیف پول» رو می‌بینی."
+    )
+
+
+def wallet_line(balance: int, enough: bool) -> str:
+    """Added to an order's summary when the customer has money in the wallet."""
+    return f"\n👛 موجودی کیف پولت: {toman(balance)} تومان" + ("" if enough else " (برای این سفارش کافی نیست)")
+
+
+def wallet_sale(caption: str) -> str:
+    return f"👛 <b>یه سفارش از کیف پول پرداخت شد و خودکار تحویل شد</b>\n\n{caption}"
+
+
+def wallet_refund(order_id: int, amount: int, balance: int) -> str:
+    return (
+        f"↩️ سفارش #{fa(order_id)} انجام نشد و <b>{toman(amount)} تومان</b> به کیف پولت برگشت.\n"
+        f"👛 موجودی: <b>{toman(balance)} تومان</b>"
+    )
+
+
+def wallet_staff_view(user: sqlite3.Row, balance: int, entries: list[sqlite3.Row]) -> str:
+    lines = [f"👛 کیف پول {html.escape(person(user))}", f"موجودی: <b>{toman(balance)} تومان</b>"]
+    if entries:
+        lines += ["", "<b>آخرین تراکنش‌ها:</b>", *(_wallet_entry(e) for e in entries)]
+    lines += ["", "تغییر دستی: <code>/wallet آیدی +مبلغ توضیح</code> یا <code>-مبلغ</code>"]
+    return "\n".join(lines)
+
+
+def _wallet_change(amount: int) -> str:
+    return f"{toman(abs(amount))} تومان " + ("شارژ شد" if amount > 0 else "کم شد")
+
+
+def wallet_staff_done(user: sqlite3.Row, amount: int, balance: int) -> str:
+    who = html.escape(person(user))
+    return f"✅ کیف پول {who} {_wallet_change(amount)}.\nموجودی جدید: <b>{toman(balance)} تومان</b>"
+
+
+def wallet_changed(amount: int, balance: int, note: str | None) -> str:
+    """To the customer, after the staff changed their wallet."""
+    reason = f"\n📝 {html.escape(note)}" if note else ""
+    return f"👛 کیف پولت از طرف پشتیبانی {_wallet_change(amount)}.{reason}\nموجودی: <b>{toman(balance)} تومان</b>"
+
+
+def wallet_audit(user: sqlite3.Row, amount: int, balance: int, note: str | None, by: str) -> str:
+    reason = f"\n📝 {html.escape(note)}" if note else ""
+    return (
+        f"👛 <b>تغییر دستی کیف پول</b> ({html.escape(by)})\n"
+        f"{html.escape(person(user))}: {_wallet_change(amount)}.{reason}\nموجودی جدید: {toman(balance)} تومان"
+    )
+
+
 # ---- follow-ups: ending trials and unfinished orders ---------------------------------------------
 BTN_SHOW_CARD = "💳 شماره کارت"
 TRIAL_OFFER_USAGE = (
@@ -360,17 +479,21 @@ def reminder(reason: str, st: ServiceStatus) -> str:
 
 # ---- admin ------------------------------------------------------------------
 def receipt_caption(order: sqlite3.Row, plan: sqlite3.Row | None, user: sqlite3.Row | None) -> str:
-    kind = "تمدید" if order["kind"] == "renew" else "خرید جدید"
+    kind = {"renew": "تمدید", "topup": "شارژ کیف پول"}.get(order["kind"], "خرید جدید")
     name = html.escape((user["first_name"] or "") if user else "")
     username = f" @{html.escape(user['username'])}" if user and user["username"] else ""
     code = f" (کد: {html.escape(order['discount_code'])})" if order["discount_code"] else ""
-    plan_name = html.escape(plan["title"]) if plan else "؟"
+    plan_name = "📦 " + (html.escape(plan["title"]) if plan else "؟")
+    if order["kind"] == "topup":
+        plan_name = "👛 با تأیید، همین مبلغ به کیف پول مشتری اضافه می‌شه"
     text = (
         f"🧾 سفارش #{order['id']} | {kind}\n"
         f"👤 {name}{username} | <code>{order['tg_id']}</code>\n"
-        f"📦 {plan_name}\n"
+        f"{plan_name}\n"
         f"💰 مبلغ: <b>{toman(order['final_price'])} تومان</b>{code}"
     )
+    if order["pay_method"] == "wallet":
+        text += "\n👛 از کیف پول پرداخت شده. اگه ردش کنی، پولش به کیف پول مشتری برمی‌گرده."
     if order["usdt_amount"] is not None and (order["pay_method"] == "usdt" or order["usdt_tx"]):
         text += f"\n💎 با تتر: <code>{usdt_text(order['usdt_amount'])}</code> USDT"
         if order["usdt_tx"]:
@@ -400,9 +523,14 @@ def stats_text(s: dict[str, int]) -> str:
         f"📦 اشتراک‌های فعال (بدون تست): {fa(s['services'])}\n"
         f"🎁 اکانت‌های تست داده‌شده: {fa(s['trials'])}\n"
         f"🧾 رسیدهای در انتظار: {fa(s['pending'])}\n\n"
-        f"💰 فروش امروز: {toman(s['sales_today'])} تومان\n"
-        f"💰 فروش ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} سفارش)\n"
+        f"💰 دریافتی امروز: {toman(s['sales_today'])} تومان\n"
+        f"💰 دریافتی ۳۰ روز اخیر: {toman(s['sales_30d'])} تومان ({fa(s['orders_30d'])} خرید و تمدید)\n"
         f"🎁 اشتراک‌های دستی ۳۰ روز اخیر: {fa(s.get('manual_30d', 0))}"
+    ) + (
+        f"\n👛 موجودی همه‌ی کیف پول‌ها: {toman(s.get('wallets', 0))} تومان"
+        f" (شارژ ۳۰ روز اخیر: {toman(s.get('topups_30d', 0))} تومان)"
+        if s.get("wallets") or s.get("topups_30d")
+        else ""
     ) + (
         f"\n💎 پرداخت با تتر ۳۰ روز اخیر: {fa(s['usdt_30d'])} سفارش، {usdt_text(s['usdt_micro_30d'])} USDT"
         if s.get("usdt_30d")
@@ -488,7 +616,13 @@ def codes_text(codes: list[sqlite3.Row]) -> str:
 
 
 # ---- staff: users and subscriptions made by hand -----------------------------------
-ORDER_KINDS = {"new": "خرید", "renew": "تمدید", "manual": "دستی", "manual_renew": "تمدید دستی"}
+ORDER_KINDS = {
+    "new": "خرید",
+    "renew": "تمدید",
+    "topup": "شارژ کیف پول",
+    "manual": "دستی",
+    "manual_renew": "تمدید دستی",
+}
 ORDER_STATES = {
     "draft": "پیش‌نویس",
     "awaiting_receipt": "منتظر رسید",
@@ -518,6 +652,7 @@ def user_info(
     lines = [
         f"👤 {html.escape(user['first_name'] or '')}{username} | <code>{user['tg_id']}</code>",
         f"🎁 اکانت تست: {'گرفته' if user['trial_used'] else 'نگرفته'}",
+        f"👛 کیف پول: {toman(user['balance'])} تومان",
         f"📈 از کجا اومده: {source_name(user['source'] or ('~ref' if user['referrer_id'] else '~direct'))}",
         "",
         "📦 <b>اشتراک‌ها:</b>",
@@ -532,7 +667,9 @@ def user_info(
     lines.append("🧾 <b>آخرین سفارش‌ها:</b>")
     lines += [
         f"• #{fa(o['id'])} | {ORDER_KINDS.get(o['kind'], o['kind'])} | {ORDER_STATES.get(o['status'], o['status'])}"
-        f" | {toman(o['final_price'])} تومان" + (" | 💎 تتر" if o["pay_method"] == "usdt" or o["usdt_tx"] else "")
+        f" | {toman(o['final_price'])} تومان"
+        + (" | 💎 تتر" if o["pay_method"] == "usdt" or o["usdt_tx"] else "")
+        + (" | 👛 از کیف پول" if o["pay_method"] == "wallet" else "")
         for o in orders
     ] or ["—"]
     return "\n".join(lines)
@@ -635,6 +772,7 @@ USER_COMMANDS = [
     ("start", "منوی اصلی"),
     ("buy", "خرید اشتراک"),
     ("my", "اشتراک‌های من"),
+    ("wallet", "کیف پول و شارژش"),
     ("trial", "اکانت تست رایگان"),
     ("invite", "دعوت دوستان و کد تخفیف"),
     ("help", "آموزش اتصال"),
@@ -742,8 +880,12 @@ USDT_RATE_USAGE = (
 )
 
 
-def usdt_payment(order_id: int, amount: int, toman_price: int, wallet: str, deadline: int, minutes: int) -> str:
+def usdt_payment(
+    order_id: int, amount: int, toman_price: int, wallet: str, deadline: int, minutes: int, topup: bool = False
+) -> str:
+    """`wallet` is the shop's TRON address. `topup`: the order tops up the customer's wallet in the bot."""
     value = usdt_text(amount)
+    arrives = "کیف پولت توی ربات خودکار شارژ می‌شه" if topup else "اشتراکت خودکار همین‌جا میاد"
     return (
         f"💎 <b>پرداخت با تتر (USDT)</b> | سفارش #{fa(order_id)}\n\n"
         f"مبلغ دقیق: <code>{value}</code> USDT\n"
@@ -755,24 +897,27 @@ def usdt_payment(order_id: int, amount: int, toman_price: int, wallet: str, dead
         f"⚠️ مبلغی که به این آدرس <b>می‌رسه</b> باید دقیقاً <b>{value}</b> باشه، چون ربات پرداختت رو از روی همین "
         "مبلغ پیدا می‌کنه. اگه صرافی یا کیف پولت کارمزد رو از خود مبلغ کم می‌کنه، کارمزد رو هم بهش اضافه کن.\n"
         f"⏳ تا ساعت {clock(deadline * 1000)} ({fa(minutes)} دقیقه) وقت داری.\n\n"
-        "بعد از واریز کار دیگه‌ای لازم نیست: معمولاً چند دقیقه بعد اشتراکت خودکار همین‌جا میاد.\n"
+        f"بعد از واریز کار دیگه‌ای لازم نیست: معمولاً چند دقیقه بعد {arrives}.\n"
         "اگه مبلغ دیگه‌ای فرستادی، اسکرین‌شات انتقال رو همین‌جا بفرست تا دستی بررسی بشه."
     )
 
 
-def usdt_expired(order_id: int, hours: int) -> str:
+def usdt_expired(order_id: int, hours: int, topup: bool = False) -> str:
+    again = "اگه هنوز می‌خوای شارژ کنی، دوباره از «👛 کیف پول» شروع کن" if topup else "اگه هنوز می‌خوای بخری، یه سفارش جدید بساز"
+    arrives = "کیف پولت خودکار شارژ می‌شه" if topup else "اشتراکت خودکار ساخته می‌شه"
     return (
         f"⌛️ مهلت پرداخت تتر برای سفارش #{fa(order_id)} تموم شد.\n\n"
-        "اگه هنوز چیزی نفرستادی، دیگه نفرست؛ اگه هنوز می‌خوای بخری، یه سفارش جدید بساز تا مبلغ از نو حساب بشه.\n"
-        f"اگه همین الان فرستادی، نگران نباش: تا {fa(hours)} ساعت، هر وقت همون مبلغ برسه اشتراکت خودکار ساخته می‌شه."
+        f"اگه هنوز چیزی نفرستادی، دیگه نفرست؛ {again} تا مبلغ از نو حساب بشه.\n"
+        f"اگه همین الان فرستادی، نگران نباش: تا {fa(hours)} ساعت، هر وقت همون مبلغ برسه {arrives}."
     )
 
 
-def usdt_sale(caption: str, by: str | None = None) -> str:
+def usdt_sale(caption: str, by: str | None = None, topup: bool = False) -> str:
+    done = "کیف پول شارژ شد" if topup else "اشتراک تحویل شد"
     head = (
-        f"💎 <b>واریز تتر به سفارش وصل شد و اشتراک تحویل شد</b> ({html.escape(by)})"
+        f"💎 <b>واریز تتر به سفارش وصل شد و {done}</b> ({html.escape(by)})"
         if by
-        else "💎 <b>پرداخت تتر رسید و اشتراک خودکار تحویل شد</b>"
+        else f"💎 <b>پرداخت تتر رسید و خودکار {done}</b>"
     )
     return f"{head}\n\n{caption}"
 

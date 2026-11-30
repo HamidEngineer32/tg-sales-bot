@@ -38,7 +38,7 @@ def test_profile_and_menus_per_role():
             assert "ZYRON" in short and len(short) <= 120
 
             menu = menus(h)
-            assert menu["default"] == ["start", "buy", "my", "trial", "invite", "help", "support"]
+            assert menu["default"] == ["start", "buy", "my", "wallet", "trial", "invite", "help", "support"]
             assert {"stats", "broadcast", "give", "buy"} <= set(menu[ADMIN])
             assert {"pending", "give", "user", "buy"} <= set(menu[REVIEWER]) and "stats" not in menu[REVIEWER]
             assert len(menu[ADMIN]) == len(set(menu[ADMIN]))  # "admin"/"pending"... appear once

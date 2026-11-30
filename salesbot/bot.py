@@ -37,7 +37,7 @@ from telegram.ext import (
 
 from . import texts as T
 from . import traffic
-from .config import Config
+from .config import WALLET_MAX, WALLET_MIN, Config
 from .db import DB
 from .logic import (
     USDT_MINUTES,
@@ -172,6 +172,7 @@ class SalesBot:
             "invite": self.referral,
             "help": self.guide,
             "support": self.support,
+            "wallet": self.cmd_wallet,
         }
         for name, handler in user_commands.items():
             app.add_handler(CommandHandler(name, self._user_command(handler), filters=private))
@@ -238,7 +239,9 @@ class SalesBot:
     async def _set_profile(self, bot: Bot) -> None:
         """Description, short description and command menus (users, reviewers, admins) in Telegram."""
         referral = self.cfg.referral_percent > 0
-        user_menu = [(c, d) for c, d in T.USER_COMMANDS if c != "trial" or self.cfg.trial_enabled]
+        shown = {"trial": self.cfg.trial_enabled, "wallet": self.cfg.wallet_enabled}
+        hidden = {name for name, on in shown.items() if not on}
+        user_menu = [(c, d) for c, d in T.USER_COMMANDS if c not in hidden]
         steps = [
             ("description", bot.set_my_description(T.bot_description(self.cfg.brand, self.cfg.trial_enabled, referral))),
             ("short description", bot.set_my_short_description(T.bot_short_description(self.cfg.brand))),
@@ -322,7 +325,8 @@ class SalesBot:
     # ---- shared helpers ----------------------------------------------------
     def main_menu(self, tg_id: int) -> ReplyKeyboardMarkup:
         rows = [[T.BTN_BUY, T.BTN_MY]]
-        rows.append([T.BTN_TRIAL, T.BTN_REF] if self.cfg.trial_enabled else [T.BTN_REF])
+        extras = [T.BTN_WALLET] * self.cfg.wallet_enabled + [T.BTN_TRIAL] * self.cfg.trial_enabled + [T.BTN_REF]
+        rows += [extras[i : i + 2] for i in range(0, len(extras), 2)]
         rows.append([T.BTN_GUIDE, T.BTN_SUPPORT])
         if self.cfg.is_staff(tg_id):
             rows.append([T.BTN_ADMIN])
@@ -365,9 +369,16 @@ class SalesBot:
         return InlineKeyboardButton(text, web_app=WebAppInfo(self.cfg.webapp_url))
 
     def _order_buttons(self, order: sqlite3.Row) -> InlineKeyboardMarkup:
+        if order["kind"] == "topup":  # money into the wallet: no discount code, and not paid from the wallet
+            pay = [(T.BTN_PAY_CARD, f"pay:{order['id']}")]
+            if self.shop.usdt_ready():
+                pay.append((T.BTN_PAY_USDT, f"usdt:{order['id']}"))
+            return inline([pay, [("❌ انصراف", f"cancel:{order['id']}")]])
         rows = []
         if not order["discount_code"]:
             rows.append([("🏷 کد تخفیف دارم", f"disc:{order['id']}")])
+        if self.cfg.wallet_enabled and 0 < order["final_price"] <= self.db.balance(order["tg_id"]):
+            rows.append([(T.BTN_WALLET_PAY, f"wpay:{order['id']}")])
         if order["final_price"] > 0 and self.shop.usdt_ready():
             rows.append([(T.BTN_PAY_CARD, f"pay:{order['id']}"), (T.BTN_PAY_USDT, f"usdt:{order['id']}")])
             rows.append([("❌ انصراف", f"cancel:{order['id']}")])
@@ -444,10 +455,15 @@ class SalesBot:
             T.BTN_GUIDE: self.guide,
             T.BTN_SUPPORT: self.support,
         }
+        if self.cfg.wallet_enabled:
+            routes[T.BTN_WALLET] = self.wallet
         if self.cfg.is_staff(user_id):
             routes[T.BTN_ADMIN] = self.cmd_admin
         handler = routes.get(text)
         state = context.user_data.get("state")
+        if handler is None and state == "topup":
+            await self._topup_amount(update, context, text)
+            return
         if handler is None and state == "code":
             await self._apply_code(update, context, text)
             return
@@ -484,7 +500,7 @@ class SalesBot:
             await message.reply_text(T.RECEIPT_ALREADY)
             return
         context.user_data.pop("state", None)
-        await message.reply_text(T.RECEIPT_RECEIVED)
+        await message.reply_text(T.RECEIPT_RECEIVED_TOPUP if order["kind"] == "topup" else T.RECEIPT_RECEIVED)
         await self._notify_staff(context.bot, order["id"])
 
     async def on_other(self, update: Update, context: Ctx) -> None:
@@ -592,6 +608,13 @@ class SalesBot:
                 await self._cb_pay(update, context, int(rest))
             elif action == "usdt":
                 await self._cb_usdt(update, context, int(rest))
+            elif action == "wpay":
+                await self._cb_wallet_pay(update, context, int(rest))
+            elif action == "topup":
+                await self._cb_topup(update, context, rest)
+            elif action == "plans":
+                await query.answer()
+                await self.show_plans(update, context)
             elif action == "utx" and self.cfg.is_staff(user_id):
                 transfer_id, order_id = rest.split(":")
                 await self._cb_usdt_assign(update, context, int(transfer_id), int(order_id))
@@ -662,12 +685,11 @@ class SalesBot:
 
     async def _post_order(self, bot: Bot, chat_id: int, order: sqlite3.Row) -> None:
         plan = self.db.get_plan(order["plan_id"])
-        await bot.send_message(
-            chat_id,
-            T.order_summary(order, plan, self.cfg.ip_limit),
-            parse_mode=HTML,
-            reply_markup=self._order_buttons(order),
-        )
+        text = T.order_summary(order, plan, self.cfg.ip_limit)
+        balance = self.db.balance(order["tg_id"]) if self.cfg.wallet_enabled else 0
+        if balance > 0 and order["final_price"] > 0:
+            text += T.wallet_line(balance, balance >= order["final_price"])
+        await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=self._order_buttons(order))
 
     async def _order_in_chat(self, bot: Bot, user_id: int, plan_id: int, service_id: int | None) -> None:
         problem = self._order_problem(user_id, plan_id, service_id)
@@ -728,7 +750,7 @@ class SalesBot:
     async def _cb_discount(self, update: Update, context: Ctx, order_id: int) -> None:
         query = update.callback_query
         order = self._own_order(order_id, query.from_user.id)
-        if order is None or order["status"] != "draft" or order["discount_code"]:
+        if order is None or order["status"] != "draft" or order["discount_code"] or order["kind"] == "topup":
             await query.answer(T.ORDER_NOT_EDITABLE, show_alert=True)
             return
         context.user_data["state"] = "code"
@@ -741,7 +763,7 @@ class SalesBot:
         order_id = context.user_data.pop("order", None)
         context.user_data.pop("state", None)
         order = self._own_order(order_id, user_id) if order_id else None
-        if order is None or order["status"] != "draft":
+        if order is None or order["status"] != "draft" or order["kind"] == "topup":
             await update.message.reply_text(T.ORDER_NOT_EDITABLE)
             return
         code = en_digits(text).strip().upper()
@@ -813,6 +835,7 @@ class SalesBot:
                 self.cfg.usdt_wallet,
                 self.shop.usdt_deadline(order),
                 USDT_MINUTES,
+                topup=order["kind"] == "topup",
             ),
             parse_mode=HTML,
             reply_markup=inline([[("❌ انصراف", f"cancel:{order_id}")]]),
@@ -827,6 +850,125 @@ class SalesBot:
         context.user_data.pop("state", None)
         await query.answer()
         await query.message.reply_text(T.ORDER_CANCELLED)
+
+    # ---- the wallet ----------------------------------------------------------
+    # A customer tops the wallet up with an order of its own kind ('topup'), paid like any other: a card
+    # receipt the staff approve, or USDT. An order of a subscription can then be paid from it at once.
+    async def cmd_wallet(self, update: Update, context: Ctx) -> None:
+        """/wallet: one's own wallet. /wallet USER [+AMOUNT | -AMOUNT [NOTE]] (admins): a customer's."""
+        if context.args and self.cfg.is_admin(update.effective_user.id):
+            await self._staff_wallet(update, context)
+        else:
+            await self.wallet(update, context)
+
+    async def wallet(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if not self.cfg.wallet_enabled:
+            await message.reply_text(T.WALLET_OFF)
+            return
+        user_id = update.effective_user.id
+        amounts = [(T.topup_button(amount), f"topup:{amount}") for amount in self.cfg.wallet_topups]
+        rows = [amounts[i : i + 2] for i in range(0, len(amounts), 2)] + [[(T.BTN_TOPUP_CUSTOM, "topup:custom")]]
+        await message.reply_text(
+            T.wallet_info(self.db.balance(user_id), self.db.balance_entries(user_id)),
+            parse_mode=HTML,
+            reply_markup=inline(rows),
+        )
+
+    async def _cb_topup(self, update: Update, context: Ctx, rest: str) -> None:
+        query = update.callback_query
+        if not self.cfg.wallet_enabled:
+            await query.answer(T.WALLET_OFF, show_alert=True)
+            return
+        if rest == "custom":
+            context.user_data["state"] = "topup"
+            await query.answer()
+            await query.message.reply_text(T.ASK_TOPUP, parse_mode=HTML)
+            return
+        amount = int(rest)
+        context.user_data.pop("state", None)
+        await query.answer()
+        await self._start_topup(context.bot, query.from_user.id, amount)
+
+    async def _topup_amount(self, update: Update, context: Ctx, text: str) -> None:
+        """The amount typed after "another amount"."""
+        raw = en_digits(text)
+        for extra in (",", "٬", "،", " ", "تومان", "تومن"):
+            raw = raw.replace(extra, "")
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 12) or not WALLET_MIN <= int(raw) <= WALLET_MAX:
+            await update.message.reply_text(T.TOPUP_LIMITS)  # still waiting for an amount
+            return
+        context.user_data.pop("state", None)
+        await self._start_topup(context.bot, update.effective_user.id, int(raw))
+
+    async def _start_topup(self, bot: Bot, user_id: int, amount: int) -> None:
+        if not WALLET_MIN <= amount <= WALLET_MAX:
+            await bot.send_message(user_id, T.TOPUP_LIMITS)
+            return
+        order = self.db.get_order(self.db.create_order(user_id, 0, "topup", amount))
+        await bot.send_message(user_id, T.topup_summary(order), parse_mode=HTML, reply_markup=self._order_buttons(order))
+
+    async def _cb_wallet_pay(self, update: Update, context: Ctx, order_id: int) -> None:
+        """Pay an order from the wallet and deliver it at once."""
+        query = update.callback_query
+        user_id = query.from_user.id
+        order = self._own_order(order_id, user_id)
+        if (
+            order is None
+            or not self.cfg.wallet_enabled
+            or order["kind"] not in ("new", "renew")
+            or order["status"] not in ("draft", "awaiting_receipt")
+        ):
+            await query.answer(T.ORDER_NOT_EDITABLE, show_alert=True)
+            return
+        context.user_data.pop("state", None)
+        if not self.db.pay_from_balance(order_id, user_id):
+            await query.answer(T.WALLET_SHORT, show_alert=True)
+            return
+        await query.answer()
+        try:
+            await self._deliver(context.bot, order_id, admin_id=None)
+        except (ShopError, PanelError) as exc:
+            # The money stays taken and the order waits for the staff: approving it delivers it once the
+            # fault is fixed, rejecting it puts the money back in the wallet.
+            log.error("order %s paid from the wallet failed: %s", order_id, exc)
+            await query.message.reply_text(T.DELIVERY_FAILED_USER)
+            await self._notify_staff(context.bot, order_id, error=str(exc))
+            return
+        _, caption = self._receipt_caption(order_id)
+        await self._tell_admins(context.bot, T.wallet_sale(caption), actor_id=0)
+
+    async def _staff_wallet(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        staff = update.effective_user
+        args = [en_digits(arg) for arg in context.args]
+        customer = self.db.find_user(args[0])
+        if customer is None:
+            await message.reply_text(T.WALLET_NO_USER)
+            return
+        if len(args) == 1:
+            text = T.wallet_staff_view(customer, self.db.balance(customer["tg_id"]), self.db.balance_entries(customer["tg_id"], 10))
+            await message.reply_text(text, parse_mode=HTML)
+            return
+        change = re.fullmatch(r"([+-])(\d{1,9})", args[1].replace(",", "").replace("٬", ""))
+        if change is None or not 0 < int(change.group(2)) <= WALLET_MAX:
+            await message.reply_text(T.WALLET_STAFF_USAGE, parse_mode=HTML)
+            return
+        amount = int(change.group(2)) * (1 if change.group(1) == "+" else -1)
+        note = " ".join(context.args[2:])[:200] or None
+        balance = self.db.change_balance(customer["tg_id"], amount, staff.id, note)
+        if balance is None:
+            await message.reply_text(T.WALLET_STAFF_SHORT)
+            return
+        await message.reply_text(T.wallet_staff_done(customer, amount, balance), parse_mode=HTML)
+        try:
+            await context.bot.send_message(customer["tg_id"], T.wallet_changed(amount, balance, note), parse_mode=HTML)
+        except Forbidden:
+            self.db.mark_blocked(customer["tg_id"])
+        except TelegramError as exc:
+            log.info("could not tell %s of the wallet change: %s", customer["tg_id"], exc)
+        by = staff.first_name or str(staff.id)
+        await self._tell_admins(context.bot, T.wallet_audit(customer, amount, balance, note, by), actor_id=staff.id)
 
     # ---- Mini App actions (called by webapp.py) ----------------------------
     # Each returns {"result": ...} for the page:
@@ -880,6 +1022,19 @@ class SalesBot:
     async def _deliver(self, bot: Bot, order_id: int, admin_id: int | None) -> None:
         result = await self.shop.fulfil(order_id, admin_id)
         order = self.db.get_order(order_id)
+        if order["kind"] == "topup":  # the money is in the wallet: say so, with a way on to the plans
+            try:
+                await bot.send_message(
+                    order["tg_id"],
+                    T.topup_done(int(order["final_price"]), result.balance),
+                    parse_mode=HTML,
+                    reply_markup=inline([[(T.BTN_BUY, "plans")]]),
+                )
+            except Forbidden:
+                self.db.mark_blocked(order["tg_id"])
+            except TelegramError as exc:
+                log.warning("could not tell %s of top-up %s: %s", order["tg_id"], order_id, exc)
+            return
         plan = self._as_ordered(self.db.get_plan(order["plan_id"]), order)
         link = self.shop.sub_link(result.service)
         text = T.service_ready(plan, link, renewed=not result.created, devices=self.cfg.ip_limit)
@@ -968,7 +1123,7 @@ class SalesBot:
             if not self.db.move_order(order_id, "processing", ("pending",)):
                 await query.answer(T.ALREADY_HANDLED, show_alert=True)
                 return
-            await query.answer("در حال ساخت اشتراک…")
+            await query.answer("در حال انجام…")
             try:
                 await self._deliver(context.bot, order_id, admin_id=admin.id)
             except (ShopError, PanelError) as exc:
@@ -985,8 +1140,14 @@ class SalesBot:
             self.db.finish_order(order_id, "rejected", admin.id)
             await query.answer("رد شد")
             order = self.db.get_order(order_id)
+            # an order paid from the wallet whose delivery failed: rejecting it gives the money back
+            balance = self.db.refund_to_balance(order_id, admin.id)
+            if balance is not None:
+                text = T.wallet_refund(order_id, int(order["final_price"]), balance)
+            else:
+                text = T.rejected(self.cfg.support)
             try:
-                await context.bot.send_message(order["tg_id"], T.rejected(self.cfg.support), parse_mode=HTML)
+                await context.bot.send_message(order["tg_id"], text, parse_mode=HTML)
             except TelegramError as exc:
                 log.info("could not notify user %s: %s", order["tg_id"], exc)
             suffix = T.rejected_by(admin.first_name or str(admin.id))
@@ -1779,8 +1940,9 @@ class SalesBot:
             return True
         by = (staff.first_name or str(staff.id)) if staff else None
         await self._close_receipts(bot, order_id, T.usdt_paid_suffix(by), None)
-        _, caption = self._receipt_caption(order_id)
-        await self._tell_admins(bot, T.usdt_sale(caption, by), actor_id=staff.id if staff else 0)
+        order, caption = self._receipt_caption(order_id)
+        sale = T.usdt_sale(caption, by, topup=order["kind"] == "topup")
+        await self._tell_admins(bot, sale, actor_id=staff.id if staff else 0)
         return True
 
     async def _usdt_unmatched(self, bot: Bot, transfer_id: int, transfer: Transfer, orders: list[sqlite3.Row]) -> None:
@@ -1817,7 +1979,8 @@ class SalesBot:
             if not self.db.move_order(order["id"], "expired", ("awaiting_receipt",)):
                 continue
             try:
-                await bot.send_message(order["tg_id"], T.usdt_expired(order["id"], USDT_WATCH_HOURS), parse_mode=HTML)
+                text = T.usdt_expired(order["id"], USDT_WATCH_HOURS, topup=order["kind"] == "topup")
+                await bot.send_message(order["tg_id"], text, parse_mode=HTML)
             except Forbidden:
                 self.db.mark_blocked(order["tg_id"])
             except TelegramError as exc:

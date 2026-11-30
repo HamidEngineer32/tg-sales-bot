@@ -56,9 +56,10 @@ class ServiceStatus:
 
 @dataclass
 class Fulfilment:
-    service: sqlite3.Row
+    service: sqlite3.Row | None  # None for a wallet top-up
     created: bool
     referral: tuple[int, str] | None  # (referrer tg id, reward code)
+    balance: int | None = None  # the wallet after a top-up
 
 
 def apply_discount(price: int, percent: int) -> int:
@@ -300,6 +301,12 @@ class Shop:
     async def fulfil(self, order_id: int, admin_id: int | None) -> Fulfilment:
         """Deliver an order that is in 'processing'. On failure the order goes back to 'pending'."""
         order = self.db.get_order(order_id)
+        if order["kind"] == "topup":
+            balance = self.db.credit_topup(order_id, admin_id)
+            if balance is None:
+                self.db.move_order(order_id, "pending", ("processing",))
+                raise ShopError("کیف پول این مشتری شارژ نشد.")
+            return Fulfilment(service=None, created=False, referral=None, balance=balance)
         plan = self.db.get_plan(order["plan_id"])
         if plan is None:
             self.db.move_order(order_id, "pending", ("processing",))

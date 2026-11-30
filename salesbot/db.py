@@ -1,9 +1,11 @@
-"""SQLite storage for users, plans, orders, services, discount codes, referrals and USDT payments."""
+"""SQLite storage for users, plans, orders, services, discount codes, referrals, USDT payments and wallets."""
 
 from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -15,7 +17,8 @@ CREATE TABLE IF NOT EXISTS users (
     joined_at    INTEGER NOT NULL,
     trial_used   INTEGER NOT NULL DEFAULT 0,
     blocked      INTEGER NOT NULL DEFAULT 0,
-    source       TEXT                          -- the ad link a new user came from (/start ad_<name>)
+    source       TEXT,                         -- the ad link a new user came from (/start ad_<name>)
+    balance      INTEGER NOT NULL DEFAULT 0    -- the wallet, in Toman; every change is in balance_log
 );
 CREATE TABLE IF NOT EXISTS plans (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -29,7 +32,8 @@ CREATE TABLE IF NOT EXISTS orders (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     tg_id           INTEGER NOT NULL,
     plan_id         INTEGER NOT NULL,
-    kind            TEXT NOT NULL,              -- 'new', 'renew', or by staff: 'manual', 'manual_renew'
+    kind            TEXT NOT NULL,              -- 'new', 'renew', 'topup' (of the wallet; plan_id is 0),
+                                                -- or by staff: 'manual', 'manual_renew'
     service_id      INTEGER,
     price           INTEGER NOT NULL,
     final_price     INTEGER NOT NULL,
@@ -43,7 +47,7 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at      INTEGER NOT NULL,
     decided_at      INTEGER,
     decided_by      INTEGER,
-    pay_method      TEXT,                       -- 'card' or 'usdt': the payment button pressed last
+    pay_method      TEXT,                       -- 'card', 'usdt' or 'wallet': the payment button pressed last
     usdt_amount     INTEGER,                    -- the order's unique USDT amount, in micro-USDT
     usdt_at         INTEGER,                    -- when that amount was given (unix seconds)
     usdt_tx         TEXT,                       -- the TRON transaction that paid it
@@ -99,6 +103,18 @@ CREATE TABLE IF NOT EXISTS usdt_transfers (
     order_id  INTEGER,                          -- the order it paid; NULL = it matched no order
     seen_at   INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS balance_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,  -- every change of a wallet
+    tg_id       INTEGER NOT NULL,
+    amount      INTEGER NOT NULL,               -- Toman: above zero is money in, below zero money out
+    kind        TEXT NOT NULL,                  -- 'topup', 'payment' (of an order), 'refund' (of one), 'staff'
+    order_id    INTEGER,                        -- the top-up order, or the order paid or refunded
+    staff_id    INTEGER,                        -- who changed it by hand
+    note        TEXT,
+    balance     INTEGER NOT NULL,               -- the wallet after this change
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_balance_log_tg ON balance_log(tg_id);
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,               -- values the admins change from Telegram, e.g. the USDT rate
     value       TEXT NOT NULL,
@@ -135,6 +151,7 @@ class DB:
             ("orders", "usdt_at", "INTEGER"),
             ("orders", "usdt_tx", "TEXT"),
             ("orders", "reminded_at", "INTEGER"),
+            ("users", "balance", "INTEGER NOT NULL DEFAULT 0"),
         )
         for table, column, kind in added:
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
@@ -155,6 +172,17 @@ class DB:
 
     def _all(self, sql: str, args: tuple = ()) -> list[sqlite3.Row]:
         return self.conn.execute(sql, args).fetchall()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """All the statements inside happen, or none of them does."""
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        self.conn.execute("COMMIT")
 
     def _run(self, sql: str, args: tuple = ()) -> sqlite3.Cursor:
         return self.conn.execute(sql, args)
@@ -187,8 +215,10 @@ class DB:
         self._run("UPDATE users SET source = ? WHERE tg_id = ? AND source IS NULL", (source, tg_id))
 
     def source_report(self, since: int = 0) -> list[sqlite3.Row]:
-        """Per source of users who joined since `since`: users, buyers and their approved sales.
+        """Per source of users who joined since `since`: users, buyers and the money they paid.
 
+        A buyer has bought or renewed a subscription. The money is what came in: subscriptions paid by
+        card or USDT and wallet top-ups, not what was then spent from a wallet (it would count twice).
         Sources: the ad name, '~ref' for invited users, '~direct' for everyone else."""
         return self._all(
             """
@@ -196,9 +226,11 @@ class DB:
                         WHEN u.referrer_id IS NOT NULL THEN '~ref' ELSE '~direct' END AS src,
                    COUNT(*) AS users,
                    SUM(CASE WHEN EXISTS (SELECT 1 FROM orders o WHERE o.tg_id = u.tg_id
-                                         AND o.status = 'approved' AND o.final_price > 0) THEN 1 ELSE 0 END) AS buyers,
+                                         AND o.status = 'approved' AND o.final_price > 0
+                                         AND o.kind IN ('new', 'renew')) THEN 1 ELSE 0 END) AS buyers,
                    COALESCE(SUM((SELECT SUM(o.final_price) FROM orders o
-                                 WHERE o.tg_id = u.tg_id AND o.status = 'approved')), 0) AS sales
+                                 WHERE o.tg_id = u.tg_id AND o.status = 'approved'
+                                 AND COALESCE(o.pay_method, '') != 'wallet')), 0) AS sales
             FROM users u
             WHERE u.joined_at >= ?
             GROUP BY src
@@ -417,10 +449,88 @@ class DB:
         return self._all("SELECT * FROM orders WHERE tg_id = ? ORDER BY id DESC LIMIT ?", (tg_id, limit))
 
     def paid_orders_count(self, tg_id: int) -> int:
+        """Subscriptions bought or renewed (topping up the wallet is not one)."""
         row = self._one(
-            "SELECT COUNT(*) AS n FROM orders WHERE tg_id = ? AND status = 'approved' AND final_price > 0", (tg_id,)
+            "SELECT COUNT(*) AS n FROM orders WHERE tg_id = ? AND status = 'approved' AND final_price > 0"
+            " AND kind IN ('new', 'renew')",
+            (tg_id,),
         )
         return row["n"]
+
+    # ---- wallets -----------------------------------------------------------
+    def balance(self, tg_id: int) -> int:
+        row = self._one("SELECT balance FROM users WHERE tg_id = ?", (tg_id,))
+        return int(row["balance"]) if row is not None else 0
+
+    def _move_balance(
+        self, tg_id: int, amount: int, kind: str, order_id: int | None, staff_id: int | None = None, note: str | None = None
+    ) -> int | None:
+        """Inside a transaction: change a wallet by `amount` and log it. None, and nothing changed, if
+        there is no such user or the wallet would go below zero."""
+        row = self._one("SELECT balance FROM users WHERE tg_id = ?", (tg_id,))
+        if row is None or row["balance"] + amount < 0:
+            return None
+        balance = row["balance"] + amount
+        self._run("UPDATE users SET balance = ? WHERE tg_id = ?", (balance, tg_id))
+        self._run(
+            "INSERT INTO balance_log (tg_id, amount, kind, order_id, staff_id, note, balance, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (tg_id, amount, kind, order_id, staff_id, note, balance, _now()),
+        )
+        return balance
+
+    def change_balance(self, tg_id: int, amount: int, staff_id: int, note: str | None = None) -> int | None:
+        """A change by the staff (a gift, a correction, money paid back). Returns the new balance, or None
+        if there is no such user or the wallet does not hold that much."""
+        with self._transaction():
+            return self._move_balance(tg_id, amount, "staff", None, staff_id, note)
+
+    def credit_topup(self, order_id: int, staff_id: int | None) -> int | None:
+        """Finish a top-up order that is in 'processing': its amount goes into the wallet and the order is
+        approved, both or neither. Returns the new balance, or None if it is not such an order."""
+        with self._transaction():
+            order = self._one("SELECT * FROM orders WHERE id = ? AND kind = 'topup' AND status = 'processing'", (order_id,))
+            if order is None:
+                return None
+            balance = self._move_balance(order["tg_id"], int(order["final_price"]), "topup", order_id)
+            if balance is None:
+                return None
+            self._run(
+                "UPDATE orders SET status = 'approved', decided_at = ?, decided_by = ? WHERE id = ?",
+                (_now(), staff_id, order_id),
+            )
+            return balance
+
+    def pay_from_balance(self, order_id: int, tg_id: int) -> bool:
+        """Pay an open order of a subscription from its owner's wallet: the price leaves the wallet and the
+        order goes to 'processing', both or neither. False if the wallet does not hold the price."""
+        with self._transaction():
+            order = self._one(
+                "SELECT * FROM orders WHERE id = ? AND tg_id = ? AND kind IN ('new', 'renew')"
+                " AND status IN ('draft', 'awaiting_receipt') AND final_price > 0",
+                (order_id, tg_id),
+            )
+            if order is None or self._move_balance(tg_id, -int(order["final_price"]), "payment", order_id) is None:
+                return False
+            self._run("UPDATE orders SET status = 'processing', pay_method = 'wallet' WHERE id = ?", (order_id,))
+            return True
+
+    def refund_to_balance(self, order_id: int, staff_id: int | None) -> int | None:
+        """Give back what a rejected order took from the wallet, once. Returns the new balance, or None
+        if the order is not a rejected one, was not paid from the wallet, or was refunded already."""
+        with self._transaction():
+            paid = self._one(
+                "SELECT COALESCE(SUM(amount), 0) AS total FROM balance_log"
+                " WHERE order_id = ? AND kind IN ('payment', 'refund')",
+                (order_id,),
+            )["total"]
+            order = self._one("SELECT * FROM orders WHERE id = ? AND status = 'rejected'", (order_id,))
+            if order is None or paid >= 0:
+                return None
+            return self._move_balance(order["tg_id"], -paid, "refund", order_id, staff_id)
+
+    def balance_entries(self, tg_id: int, limit: int = 5) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM balance_log WHERE tg_id = ? ORDER BY id DESC LIMIT ?", (tg_id, limit))
 
     # ---- services ----------------------------------------------------------
     def add_service(self, tg_id: int, email: str, sub_id: str, plan_id: int | None, is_trial: bool) -> int:
@@ -577,19 +687,28 @@ class DB:
             "services": self._one("SELECT COUNT(*) AS n FROM services WHERE active = 1 AND is_trial = 0")["n"],
             "trials": self._one("SELECT COUNT(*) AS n FROM services WHERE is_trial = 1")["n"],
             "pending": self._one("SELECT COUNT(*) AS n FROM orders WHERE status = 'pending'")["n"],
+            # money that came in: paid by card or USDT, top-ups too; not what was spent from a wallet
             "sales_today": self._one(
-                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?",
+                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
+                " AND COALESCE(pay_method, '') != 'wallet'",
                 (day_start,),
             )["n"],
             "sales_30d": self._one(
-                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?",
+                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
+                " AND COALESCE(pay_method, '') != 'wallet'",
                 (month_start,),
             )["n"],
             "orders_30d": self._one(
                 "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
-                " AND kind NOT IN ('manual', 'manual_renew')",
+                " AND kind IN ('new', 'renew')",
                 (month_start,),
             )["n"],
+            "topups_30d": self._one(
+                "SELECT COALESCE(SUM(final_price), 0) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
+                " AND kind = 'topup'",
+                (month_start,),
+            )["n"],
+            "wallets": self._one("SELECT COALESCE(SUM(balance), 0) AS n FROM users")["n"],
             "manual_30d": self._one(
                 "SELECT COUNT(*) AS n FROM orders WHERE status = 'approved' AND decided_at >= ?"
                 " AND kind IN ('manual', 'manual_renew')",

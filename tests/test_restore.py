@@ -19,7 +19,7 @@ from salesbot.utils import DAY_MS, GB  # noqa: E402
 from test_salesbot import STORED, ReplacingPanel  # noqa: E402
 
 NOW = 1_800_000_000_000
-OFF = NOW - 2 * DAY_MS + 3_600_000  # switched off a little under two days ago: two days back
+OFF = NOW - 2 * DAY_MS + 3_600_000  # switched off a little under two days ago
 T0 = (NOW - 10 * DAY_MS) // 1000  # the first order was approved ten days ago (unix seconds)
 PAID = {"email": "tg5_12", "tg_id": 5, "is_trial": 0, "created_at": T0}
 
@@ -32,10 +32,15 @@ def restore(service=PAID, orders=(), used=GB, **options):
     return rw.plan_restore(service, list(orders), used, NOW, OFF, 1.0, 1, **options)
 
 
-def test_used_subscription_gets_the_time_from_its_order_and_the_days_it_was_off():
+def left_at_switch_off(expiry):
+    """The expiry that gives back, from now, the time left when the subscription was switched off."""
+    return NOW + (expiry - OFF)
+
+
+def test_used_subscription_gets_back_the_time_it_had_left():
     plan = restore(orders=[order(12, "new", 50, 30, T0)])
     assert plan.total == 50 * GB
-    assert plan.expiry == T0 * 1000 + 30 * DAY_MS + 2 * DAY_MS
+    assert plan.expiry == left_at_switch_off(T0 * 1000 + 30 * DAY_MS)
     assert (plan.enable, plan.tg_id, plan.comment, plan.source) == (True, 5, "order 12", "orders")
 
 
@@ -47,47 +52,65 @@ def test_never_used_subscription_starts_on_first_connection_again():
 def test_renewals_add_time_the_way_the_bot_does():
     running = restore(orders=[order(12, "new", 50, 30, T0), order(20, "renew", 100, 30, T0 + 5 * 86400)])
     assert running.total == 100 * GB
-    assert running.expiry == T0 * 1000 + 60 * DAY_MS + 2 * DAY_MS
+    assert running.expiry == left_at_switch_off(T0 * 1000 + 60 * DAY_MS)
     ended = T0 - 40 * 86400  # the first period was over when it was renewed
     renewed_late = restore(orders=[order(12, "new", 50, 30, ended), order(20, "renew", 50, 30, T0)])
-    assert renewed_late.expiry == T0 * 1000 + 30 * DAY_MS + 2 * DAY_MS
+    assert renewed_late.expiry == left_at_switch_off(T0 * 1000 + 30 * DAY_MS)
 
 
-def test_a_finished_trial_or_used_up_volume_stays_off():
+def test_what_had_ended_before_it_was_switched_off_stays_off():
+    old = T0 - 30 * 86400
+    ended = restore(orders=[order(12, "new", 50, 30, old)])
+    assert (ended.expiry, ended.enable) == (old * 1000 + 30 * DAY_MS, False)
     trial = restore(service={**PAID, "email": "tg5_trial", "is_trial": 1}, used=0)
-    assert (trial.total, trial.expiry) == (GB, T0 * 1000 + DAY_MS + 2 * DAY_MS)
+    assert (trial.total, trial.expiry) == (GB, T0 * 1000 + DAY_MS)
     assert (trial.enable, trial.comment, trial.source) == (False, "trial", "trial")
     assert not restore(orders=[order(12, "new", 50, 30, T0)], used=50 * GB).enable
+
+
+def test_a_trial_running_when_switched_off_gets_its_hours_back():
+    made = (OFF - 6 * 3_600_000) // 1000  # six hours into its day
+    trial = restore(service={**PAID, "email": "tg5_trial", "is_trial": 1, "created_at": made}, used=0)
+    assert (trial.expiry, trial.enable) == (NOW + 18 * 3_600_000, True)
 
 
 def test_backup_values_win_and_a_manual_order_keeps_its_comment():
     plan = restore(
         orders=[order(12, "manual", 50, 30, T0, decided_by=99)], backup={"total": 20 * GB, "expiry": NOW + 3 * DAY_MS}
     )
-    assert (plan.total, plan.expiry, plan.source) == (20 * GB, NOW + 5 * DAY_MS, "backup")
+    assert (plan.total, plan.expiry, plan.source) == (20 * GB, left_at_switch_off(NOW + 3 * DAY_MS), "backup")
     assert plan.comment == "manual 12 by 99"
     waiting = restore(orders=[order(12, "new", 50, 30, T0)], backup={"total": 50 * GB, "expiry": -30 * DAY_MS})
-    assert waiting.expiry == -30 * DAY_MS  # time not started yet: nothing to give back
+    assert waiting.expiry == -30 * DAY_MS  # its time had not started: nothing to give back
 
 
-def test_extra_days_replaces_the_days_it_was_off():
-    assert restore(orders=[order(12, "new", 50, 30, T0)], extra_days=0).expiry == T0 * 1000 + 30 * DAY_MS
+def test_a_size_the_orders_never_recorded_is_left_alone():
+    # A custom /give before 7 Azar: the order has no size or length and no plan behind it.
+    assert restore(orders=[order(4, "manual", 0, 0, T0)]) is None
+    assert restore(orders=[]) is None
 
 
-class PanelWithTraffic(ReplacingPanel):
+class Panels:
+    """One ReplacingPanel per client, picked by the email at the end of the URL."""
+
+    def __init__(self, records):
+        self.panels = {email: ReplacingPanel(record) for email, record in records.items()}
+
     def __call__(self, request):
+        email = request.url.path.rsplit("/", 1)[-1]
         if "/clients/traffic/" in request.url.path:
             return httpx.Response(200, json={"success": True, "obj": {"up": GB, "down": 0}})
-        return super().__call__(request)
+        return self.panels[email](request)
 
 
 def test_only_apply_changes_the_panel_and_nothing_personal_is_printed(tmp_path, monkeypatch, capsys):
     db = DB(str(tmp_path / "bot.db"))
     db.upsert_user(1, "u", "U")
     plan_id = db.add_plan("p", 50, 30, 1000)
-    order_id = db.create_order(1, plan_id, "new", 1000, gb=50, days=30)
-    service_id = db.add_service(1, "tg1_5", "abc", plan_id, is_trial=False)
-    db.finish_order(order_id, "approved", 1, service_id)
+    old_gift = db.create_order(1, 0, "manual", 0)  # from before orders recorded sizes
+    db.finish_order(old_gift, "approved", 1, db.add_service(1, f"tg1_{old_gift}", "old", None, is_trial=False))
+    paid = db.create_order(1, plan_id, "new", 1000, gb=50, days=30)
+    db.finish_order(paid, "approved", 1, db.add_service(1, "tg1_5", "abc", plan_id, is_trial=False))
     (tmp_path / ".env").write_text(
         "BOT_TOKEN=1:a\nADMIN_IDS=1\nPANEL_URL=https://p/\nPANEL_TOKEN=t\nINBOUND_IDS=1\n"
         "SUB_URL_PREFIX=https://s/\nCARD_NUMBER=1\nDB_PATH=bot.db\n"
@@ -95,23 +118,26 @@ def test_only_apply_changes_the_panel_and_nothing_personal_is_printed(tmp_path, 
     now = int(time.time() * 1000)
     wiped = {**STORED, "enable": False, "totalGB": 0, "expiryTime": 0, "limitIp": 0, "tgId": 0, "comment": "",
              "updatedAt": now - DAY_MS // 2}
-    panel = PanelWithTraffic(wiped)
+    panels = Panels({"tg1_5": wiped, f"tg1_{old_gift}": {**wiped, "email": f"tg1_{old_gift}"}})
     monkeypatch.setattr(
-        rw, "Panel", lambda url, token, verify: Panel(url, token, verify, transport=httpx.MockTransport(panel))
+        rw, "Panel", lambda url, token, verify: Panel(url, token, verify, transport=httpx.MockTransport(panels))
     )
-    args = argparse.Namespace(dir=str(tmp_path), apply=False, backup=None, extra_days=None)
+    args = argparse.Namespace(dir=str(tmp_path), apply=False, backup=None)
 
     assert asyncio.run(rw.run(args)) == 0
-    assert panel.bodies == [] and panel.record == wiped
+    assert all(p.bodies == [] for p in panels.panels.values())
+    assert panels.panels["tg1_5"].record == wiped
 
     args.apply = True
     assert asyncio.run(rw.run(args)) == 0
-    record = panel.record
+    record = panels.panels["tg1_5"].record
     assert (record["enable"], record["totalGB"], record["limitIp"]) == (True, 50 * GB, 0)
     assert (record["tgId"], record["comment"], record["uuid"]) == (1, "order 5", STORED["uuid"])
-    assert record["expiryTime"] > now + 29 * DAY_MS  # 30 days from approval, plus the day it was off
+    assert record["expiryTime"] > now + 30 * DAY_MS  # 30 days from approval, plus the half day it was off
+    assert panels.panels[f"tg1_{old_gift}"].bodies == []  # left to be set by hand
     out = capsys.readouterr().out
-    assert f"order #{order_id}" in out and "tg1" not in out and STORED["uuid"] not in out
+    assert f"order #{paid}" in out and f"order #{old_gift}: its volume and length are not known" in out
+    assert "tg1" not in out and STORED["uuid"] not in out
 
     assert asyncio.run(rw.run(args)) == 0
-    assert "No subscription" in capsys.readouterr().out
+    assert "0 restored, 0 failed, 1 to set by hand." in capsys.readouterr().out  # the restored one is not found again

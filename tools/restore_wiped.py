@@ -13,15 +13,16 @@ no volume, no expiry) and gives them back what they had. Run it on the main serv
 
 Without a backup, the volume is the last order's and the expiry is rebuilt from the approved orders as if
 the customer first connected when the first one was approved. A subscription never used and never renewed
-starts on first connection again. Time that was already running gets back the days the subscription was
-off (--extra-days sets that number instead). Only order numbers are printed: no Telegram ids or UUIDs.
+starts on first connection again. One whose time was running gets back, from now, the time it had left
+when it was switched off; one that had ended by then stays off. A subscription made by hand with a custom
+size before 7 Azar (28 Nov), when orders did not record sizes, is left to be set by hand.
+Only order numbers are printed: no Telegram ids or UUIDs.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import math
 import os
 import sqlite3
 import sys
@@ -63,11 +64,11 @@ def plan_restore(
     trial_gb: float,
     trial_days: int,
     backup: dict | None = None,
-    extra_days: int | None = None,
-) -> Restore:
-    """What a switched-off subscription gets back. `orders` are its approved plan orders, oldest first,
-    each with id, kind, gb, days, decided_at (unix seconds) and decided_by. Times in milliseconds."""
-    days_off = math.ceil(max(now - off_since, 0) / DAY_MS) if extra_days is None else extra_days
+) -> Restore | None:
+    """What a switched-off subscription gets back, or None when its volume and length are unknown.
+
+    `orders` are its approved plan orders, oldest first, each with id, kind, gb, days, decided_at (unix
+    seconds) and decided_by; a size or length of 0 means the order did not record it. Times in ms."""
     if service["is_trial"]:
         comment = "trial"
     elif orders and orders[0]["kind"] == "manual":
@@ -76,10 +77,12 @@ def plan_restore(
         comment = f"order {service['email'].rsplit('_', 1)[-1]}"
     if backup is not None:
         total, expiry, source = int(backup["total"]), int(backup["expiry"]), "backup"
-    elif service["is_trial"] or not orders:
+    elif service["is_trial"]:
         total = int(trial_gb * GB)
         expiry = int(service["created_at"]) * 1000 + trial_days * DAY_MS
         source = "trial"
+    elif not orders or not orders[-1]["gb"] or not all(order["days"] for order in orders):
+        return None
     else:
         total = int(float(orders[-1]["gb"]) * GB)
         if used == 0 and len(orders) == 1:
@@ -89,8 +92,8 @@ def plan_restore(
             for order in orders[1:]:
                 expiry = renewed_expiry(expiry, int(order["days"]), int(order["decided_at"]) * 1000)
         source = "orders"
-    if expiry > 0:
-        expiry += days_off * DAY_MS
+    if expiry > off_since:
+        expiry = now + (expiry - off_since)  # the time it had left when switched off, from now on
     enable = (expiry <= 0 or expiry > now) and (total == 0 or used < total)
     return Restore(total, expiry, enable, int(service["tg_id"]), comment, source)
 
@@ -167,7 +170,7 @@ async def run(args: argparse.Namespace) -> int:
     services, orders = bot_data(db_path)
     panel = Panel(cfg.panel_url, cfg.panel_token, cfg.panel_verify_tls)
     now = int(time.time() * 1000)
-    found = failed = 0
+    found = failed = unknown = 0
     try:
         for service in services:
             email = service["email"]
@@ -177,16 +180,19 @@ async def run(args: argparse.Namespace) -> int:
                 continue  # deleted from the panel
             if not wiped(record):
                 continue
-            found += 1
             traffic = await panel.traffic(email)
             used = int(traffic.get("up") or 0) + int(traffic.get("down") or 0)
             its_orders = orders.get(service["id"], [])
             backup = backup_values(args.backup, email) if args.backup else None
             off_since = int(record.get("updatedAt") or now)
-            plan = plan_restore(
-                service, its_orders, used, now, off_since, cfg.trial_gb, cfg.trial_days, backup, args.extra_days
-            )
-            number = f"order #{its_orders[-1]['id']}" if its_orders else f"trial #{service['id']}"
+            plan = plan_restore(service, its_orders, used, now, off_since, cfg.trial_gb, cfg.trial_days, backup)
+            number = f"order #{its_orders[-1]['id']}" if its_orders else f"subscription #{service['id']}"
+            if plan is None:
+                unknown += 1
+                print(f"{number}: its volume and length are not known (made by hand before 7 Azar): "
+                      "left alone, set them in the panel and turn it on")
+                continue
+            found += 1
             print(describe(number, plan, used))
             if args.apply:
                 changes = {
@@ -201,12 +207,13 @@ async def run(args: argparse.Namespace) -> int:
                     print(f"   FAILED: {exc}")
     finally:
         await panel.close()
-    if not found:
+    by_hand = f", {unknown} to set by hand" if unknown else ""
+    if not found and not unknown:
         print("No subscription is switched off with its volume and expiry wiped.")
     elif not args.apply:
-        print(f"\n{found} to restore. Nothing was changed: run it again with --apply to do it.")
+        print(f"\n{found} to restore{by_hand}. Nothing was changed: run it again with --apply to do it.")
     else:
-        print(f"\n{found - failed} restored, {failed} failed.")
+        print(f"\n{found - failed} restored, {failed} failed{by_hand}.")
     return 1 if failed else 0
 
 
@@ -214,7 +221,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--apply", action="store_true", help="change the panel (without it, only show)")
     parser.add_argument("--backup", help="a copy of the panel's x-ui.db from before the subscriptions were wiped")
-    parser.add_argument("--extra-days", type=int, help="days to add to running time (default: the days it was off)")
     parser.add_argument("--dir", default=BOT_DIR, help="the bot's folder, with its .env (default: %(default)s)")
     sys.exit(asyncio.run(run(parser.parse_args())))
 

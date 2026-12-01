@@ -161,7 +161,7 @@ class FakePanel:
     async def reset_traffic(self, email):
         self.calls.append(("reset", email))
 
-    async def update_client(self, email, changes):
+    async def update_client(self, email, changes, record=None):
         self.calls.append(("update", email, dict(changes)))
         self.clients[email].update(changes)
 
@@ -338,52 +338,77 @@ def test_panel_get_client_shapes_and_errors():
         run(panel.get_client("d"))
 
 
-def test_panel_update_sends_only_the_changes():
-    seen = {}
+class ReplacingPanel:
+    """The client endpoints of 3x-ui v3.11 over HTTP. Its update is not a partial one: every settable
+    field takes the value sent, so one left out becomes false, 0 or "". Only the UUID ("id") is kept
+    when left out, and a field of the wrong JSON type fails, as in the panel's Go binding."""
 
-    def handler(request):
-        seen["url"] = str(request.url)
-        seen["body"] = json.loads(request.content)
-        return httpx.Response(200, json={"success": True})
-
-    run(make_panel(handler).update_client("tg1_5", {"limitIp": 2}))
-    assert seen["url"].endswith("/panel/api/clients/update/tg1_5")
-    assert seen["body"] == {"limitIp": 2, "email": "tg1_5"}
-
-
-def test_renewal_never_sends_the_stored_record_back():
-    # /clients/get returns the panel's stored record: "id" is its row number and "uuid" the
-    # VLESS id. The update endpoint reads "id" as the UUID and rejects a number, so a renewal
-    # must send only the fields it changes.
-    record = {
-        "id": 7, "email": "tg1_5", "uuid": "11111111-2222-3333-4444-555555555555", "subId": "abc",
-        "reverse": "", "keepAlive": 0, "limitIp": 0, "totalGB": 10 * GB, "expiryTime": -30 * DAY_MS,
-        "enable": False, "tgId": 1,
+    REPLACED = {
+        "enable": False, "totalGB": 0, "expiryTime": 0, "limitIp": 0, "limitHwid": 0, "tgId": 0, "comment": "",
+        "flow": "", "group": "", "adTag": "", "reset": 0, "resetDay": 0, "resetWeekday": 0, "resetMax": 0,
     }
-    bodies = []
+    TYPES = (("id", str), ("reverse", dict), ("allowedIPs", list))
 
-    def handler(request):
+    def __init__(self, record):
+        self.record = dict(record)
+        self.bodies = []
+
+    def __call__(self, request):
         path = request.url.path
         if "/clients/get/" in path:
-            return httpx.Response(200, json={"success": True, "obj": {"client": record, "inboundIds": [1]}})
+            return httpx.Response(200, json={"success": True, "obj": {"client": dict(self.record), "inboundIds": [1, 2]}})
         if "/clients/update/" in path:
             body = json.loads(request.content)
-            bodies.append(body)
-            if not isinstance(body.get("id", ""), str):
-                return httpx.Response(200, json={"success": False, "msg": "cannot unmarshal number into .id"})
+            self.bodies.append(body)
+            wrong = [key for key, kind in self.TYPES if key in body and not isinstance(body[key], kind)]
+            if wrong:
+                return httpx.Response(200, json={"success": False, "msg": f"cannot unmarshal into .{wrong[0]}"})
+            for key, empty in self.REPLACED.items():
+                self.record[key] = body.get(key, empty)
+            self.record["uuid"] = body.get("id") or self.record["uuid"]
         return httpx.Response(200, json={"success": True})
 
+
+# What /clients/get returns for a customer: "id" is the row number and the VLESS id is "uuid".
+STORED = {
+    "id": 7, "email": "tg1_5", "uuid": "11111111-2222-3333-4444-555555555555", "subId": "abc", "flow": "",
+    "reverse": "", "allowedIPs": "", "keepAlive": 0, "limitIp": 2, "limitHwid": 0, "totalGB": 50 * GB,
+    "expiryTime": -30 * DAY_MS, "enable": True, "tgId": 1, "comment": "order 5", "group": "", "adTag": "",
+    "reset": 0, "resetDay": 0, "resetWeekday": 0, "resetMax": 0, "trafficReset": "never", "trafficResetDay": 1,
+    "createdAt": 1, "updatedAt": 2,
+}
+
+
+def shop_on(panel, ip_limit):
     db = DB(":memory:")
-    shop = Shop(load_config({**ENV, "IP_LIMIT": "2"}), db, make_panel(handler))
     db.upsert_user(1, "u", "U")
-    plan = db.get_plan(db.add_plan("p", 50, 30, 1000))
+    plan = db.get_plan(db.add_plan("p", 20, 30, 1000))
     service = db.get_service(db.add_service(1, "tg1_5", "abc", plan["id"], is_trial=False))
-    run(shop.renew_service(service, plan))
-    assert bodies[-1] == {
-        "expiryTime": -60 * DAY_MS, "totalGB": 50 * GB, "enable": True, "limitIp": 2, "email": "tg1_5",
-    }
+    return Shop(load_config({**ENV, "IP_LIMIT": str(ip_limit)}), db, make_panel(panel)), plan, service
+
+
+def test_taking_the_device_limit_off_keeps_the_client_on():
+    # 1 Dec 2026: /applylimit sent limitIp alone, and the panel switched every limited customer off
+    # and wiped their volume and expiry.
+    panel = ReplacingPanel(STORED)
+    shop, _, _ = shop_on(panel, 0)
+    assert run(shop.clear_ip_limit()) == (1, 0, 0)
+    assert panel.record == {**STORED, "limitIp": 0}
+    assert panel.bodies[-1]["id"] == STORED["uuid"]
+
+
+def test_setting_a_device_limit_keeps_the_client_on():
+    panel = ReplacingPanel({**STORED, "limitIp": 0})
+    shop, _, _ = shop_on(panel, 2)
     assert run(shop.apply_ip_limit()) == (1, 0, 0)
-    assert bodies[-1] == {"limitIp": 2, "email": "tg1_5"}
+    assert panel.record == {**STORED, "limitIp": 2}
+
+
+def test_renewal_changes_volume_and_time_and_keeps_the_rest():
+    panel = ReplacingPanel({**STORED, "enable": False})
+    shop, plan, service = shop_on(panel, 0)
+    run(shop.renew_service(service, plan))
+    assert panel.record == {**STORED, "totalGB": 20 * GB, "expiryTime": -60 * DAY_MS}
 
 
 # ---- texts and bot wiring -------------------------------------------------------

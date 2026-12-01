@@ -12,6 +12,14 @@ class PanelError(Exception):
     pass
 
 
+# Settable fields of a stored client (what /clients/get returns under "client"). The panel's update
+# gives each of them the value it is sent, so one left out is reset: they all go with every update.
+KEPT_ON_UPDATE = (
+    "subId", "flow", "group", "adTag", "comment", "tgId", "enable", "totalGB", "expiryTime", "limitIp",
+    "limitHwid", "reset", "resetDay", "resetWeekday", "resetMax", "trafficReset", "trafficResetDay",
+)
+
+
 class Panel:
     def __init__(self, base_url: str, token: str, verify_tls: bool = False, transport: httpx.AsyncBaseTransport | None = None):
         # base_url includes the panel's web base path and ends with "/", e.g. https://127.0.0.1:25618/abc123/
@@ -65,12 +73,21 @@ class Panel:
             return dict(obj)
         raise PanelError(f"unexpected client payload for {email}")
 
-    async def update_client(self, email: str, changes: dict) -> Any:
-        """Change some fields of a client; the fields left out keep their values.
+    async def update_client(self, email: str, changes: dict, record: dict | None = None) -> Any:
+        """Change some fields of a client and keep the rest.
 
-        Only the changes are sent: what /clients/get returns is the panel's stored record, whose
-        "id" is a row number, not the client UUID the update expects, so it cannot be sent back."""
-        payload = {**changes, "email": email}
+        The update endpoint is not a partial update: a settable field left out is reset (enable to
+        false, totalGB and expiryTime to 0), so the stored record (`record`, or read from the panel)
+        goes back with the changes. Its "id" is a row number; the update reads "id" as the VLESS UUID,
+        which the record holds under "uuid". Fields of other JSON types there (reverse, allowedIPs)
+        stay out, and the panel keeps those when they are left out."""
+        if record is None:
+            record = await self.get_client(email)
+        payload = {key: record[key] for key in KEPT_ON_UPDATE if key in record}
+        if record.get("uuid"):
+            payload["id"] = record["uuid"]
+        payload.update(changes)
+        payload["email"] = email
         return await self._call("POST", f"panel/api/clients/update/{self._email(email)}", payload)
 
     async def traffic(self, email: str) -> dict:

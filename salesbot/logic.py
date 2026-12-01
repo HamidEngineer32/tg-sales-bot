@@ -205,7 +205,7 @@ class Shop:
         if self.cfg.ip_limit > 0 and not int(client.get("limitIp") or 0):
             changes["limitIp"] = self.cfg.ip_limit  # a limit set by hand in the panel is kept
         await self.panel.reset_traffic(email)
-        await self.panel.update_client(email, changes)
+        await self.panel.update_client(email, changes, client)
         self.db.set_service_plan(service["id"], plan["id"])
 
     async def give(self, tg_id: int, gb: float, days: int, plan_id: int | None, staff_id: int) -> sqlite3.Row:
@@ -244,7 +244,7 @@ class Shop:
                 if int(client.get("limitIp") or 0) > 0:
                     kept += 1
                     continue
-                await self.panel.update_client(service["email"], {"limitIp": self.cfg.ip_limit})
+                await self.panel.update_client(service["email"], {"limitIp": self.cfg.ip_limit}, client)
                 changed += 1
             except PanelError as exc:
                 log.warning("device limit for %s failed: %s", service["email"], exc)
@@ -260,7 +260,7 @@ class Shop:
                 if int(client.get("limitIp") or 0) <= 0:
                     free += 1
                     continue
-                await self.panel.update_client(service["email"], {"limitIp": 0})
+                await self.panel.update_client(service["email"], {"limitIp": 0}, client)
                 changed += 1
             except PanelError as exc:
                 log.warning("removing the device limit of %s failed: %s", service["email"], exc)

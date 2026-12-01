@@ -91,7 +91,7 @@ class FakePanel:
     async def reset_traffic(self, email):
         pass
 
-    async def update_client(self, email, changes):
+    async def update_client(self, email, changes, record=None):
         self.clients[email].update(changes)
 
     async def traffic(self, email):

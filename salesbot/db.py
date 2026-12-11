@@ -125,6 +125,15 @@ CREATE TABLE IF NOT EXISTS resellers (
     added_by    INTEGER,
     created_at  INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reseller_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,  -- users asking from the bot to become resellers
+    tg_id       INTEGER NOT NULL,
+    note        TEXT,                               -- what they wrote about themselves
+    status      TEXT NOT NULL DEFAULT 'pending',    -- pending, approved, rejected
+    created_at  INTEGER NOT NULL,
+    decided_by  INTEGER,
+    decided_at  INTEGER
+);
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,               -- values the admins change from Telegram, e.g. the USDT rate
     value       TEXT NOT NULL,
@@ -635,6 +644,46 @@ class DB:
             """,
             (_now() - 30 * 86400, _now() - 30 * 86400),
         )
+
+    def add_reseller_request(self, tg_id: int, note: str) -> int | None:
+        """A user asks to become a reseller. None if they have a request waiting already."""
+        with self._transaction():
+            if self.pending_reseller_request(tg_id) is not None:
+                return None
+            return self._run(
+                "INSERT INTO reseller_requests (tg_id, note, created_at) VALUES (?, ?, ?)", (tg_id, note, _now())
+            ).lastrowid
+
+    def get_reseller_request(self, request_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM reseller_requests WHERE id = ?", (request_id,))
+
+    def pending_reseller_request(self, tg_id: int) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM reseller_requests WHERE tg_id = ? AND status = 'pending'", (tg_id,))
+
+    def last_rejection(self, tg_id: int) -> int:
+        """When the user's latest rejected request was turned down (unix seconds), 0 if never."""
+        row = self._one(
+            "SELECT MAX(decided_at) AS at FROM reseller_requests WHERE tg_id = ? AND status = 'rejected'", (tg_id,)
+        )
+        return int(row["at"] or 0)
+
+    def pending_reseller_requests(self) -> list[sqlite3.Row]:
+        return self._all("SELECT * FROM reseller_requests WHERE status = 'pending' ORDER BY id")
+
+    def decide_reseller_request(self, request_id: int, approve: bool, admin_id: int) -> bool:
+        """Approve or reject a waiting request, once: False if it was decided already. Approving makes the
+        user a reseller in the same step."""
+        with self._transaction():
+            request = self._one("SELECT * FROM reseller_requests WHERE id = ? AND status = 'pending'", (request_id,))
+            if request is None:
+                return False
+            self._run(
+                "UPDATE reseller_requests SET status = ?, decided_by = ?, decided_at = ? WHERE id = ?",
+                ("approved" if approve else "rejected", admin_id, _now(), request_id),
+            )
+            if approve:
+                self.add_reseller(request["tg_id"], (request["note"] or "")[:100] or None, admin_id)
+            return True
 
     def reseller_plans(self) -> list[sqlite3.Row]:
         """Active plans with a reseller price."""

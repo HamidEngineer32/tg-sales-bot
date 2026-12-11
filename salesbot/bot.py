@@ -207,6 +207,7 @@ class SalesBot:
             "resellers": self.cmd_resellers,
             "addreseller": self.cmd_addreseller,
             "delreseller": self.cmd_delreseller,
+            "requests": self.cmd_requests,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -346,9 +347,12 @@ class SalesBot:
     def main_menu(self, tg_id: int) -> ReplyKeyboardMarkup:
         rows = [[T.BTN_BUY, T.BTN_MY]]
         extras = [T.BTN_WALLET] * self.cfg.wallet_enabled + [T.BTN_TRIAL] * self.cfg.trial_enabled + [T.BTN_REF]
+        reseller = self.db.is_reseller(tg_id)
+        if self.cfg.reseller_signup and not reseller and not self.cfg.is_staff(tg_id):
+            extras.append(T.BTN_RS_APPLY)
         rows += [extras[i : i + 2] for i in range(0, len(extras), 2)]
         rows.append([T.BTN_GUIDE, T.BTN_SUPPORT])
-        if self.db.is_reseller(tg_id):
+        if reseller:
             rows.append([T.BTN_RESELLER])
         if self.cfg.is_staff(tg_id):
             rows.append([T.BTN_ADMIN])
@@ -486,8 +490,12 @@ class SalesBot:
         reseller = self.db.is_reseller(user_id)
         if reseller:
             routes[T.BTN_RESELLER] = self.reseller_panel
+        routes[T.BTN_RS_APPLY] = self.reseller_apply
         handler = routes.get(text)
         state = context.user_data.get("state")
+        if handler is None and state == "rs_apply":
+            await self._rs_apply_note(update, context, text)
+            return
         if handler is None and state == "rs_name" and reseller:
             await self._rs_name(update, context, text)
             return
@@ -664,6 +672,8 @@ class SalesBot:
                 await self._cb_servers(update, context)
             elif action == "bc" and self.cfg.is_admin(user_id):
                 await self._cb_broadcast(update, context, rest)
+            elif action == "rsa" and self.cfg.is_admin(user_id):
+                await self._cb_reseller_request(update, context, rest)
             elif action == "rs" and self.db.is_reseller(user_id):
                 await self._cb_reseller(update, context, rest)
             else:
@@ -1872,6 +1882,91 @@ class SalesBot:
             devices=self.cfg.ip_limit,
         )
         await self._edit(query, text)
+
+    # ---- becoming a reseller: users ask, admins decide --------------------------
+    async def reseller_apply(self, update: Update, context: Ctx) -> None:
+        user_id = update.effective_user.id
+        message = update.effective_message
+        if self.db.is_reseller(user_id):
+            await self.reseller_panel(update, context)
+            return
+        if not self.cfg.reseller_signup:
+            await message.reply_text(T.RS_APPLY_OFF)
+            return
+        if self.db.pending_reseller_request(user_id) is not None:
+            await message.reply_text(T.RS_APPLY_PENDING)
+            return
+        waited = int(time.time()) - self.db.last_rejection(user_id)
+        if waited < T.RS_APPLY_WAIT_DAYS * 86400:
+            await message.reply_text(T.rs_apply_wait(max(1, T.RS_APPLY_WAIT_DAYS - waited // 86400)))
+            return
+        context.user_data["state"] = "rs_apply"
+        await message.reply_text(T.RS_APPLY_ASK, parse_mode=HTML)
+
+    async def _rs_apply_note(self, update: Update, context: Ctx, text: str) -> None:
+        """What the user wrote about themselves: the request goes to the admins."""
+        user_id = update.effective_user.id
+        note = text.strip()
+        if not 3 <= len(note) <= T.RS_APPLY_NOTE_MAX:
+            await update.message.reply_text(T.RS_APPLY_BAD)  # still waiting
+            return
+        context.user_data.pop("state", None)
+        request_id = self.db.add_reseller_request(user_id, note)
+        if request_id is None:
+            await update.message.reply_text(T.RS_APPLY_PENDING)
+            return
+        await update.message.reply_text(T.RS_APPLY_SENT, reply_markup=self.main_menu(user_id))
+        for admin in sorted(self.cfg.admin_ids):
+            await self._send_reseller_request(context.bot, admin, self.db.get_reseller_request(request_id))
+
+    async def _send_reseller_request(self, bot: Bot, chat_id: int, request: sqlite3.Row) -> None:
+        markup = inline([[("✅ تأیید", f"rsa:ok:{request['id']}"), ("❌ رد", f"rsa:no:{request['id']}")]])
+        try:
+            await bot.send_message(
+                chat_id, T.reseller_request(request, self.db.get_user(request["tg_id"])), parse_mode=HTML, reply_markup=markup
+            )
+        except TelegramError as exc:
+            log.info("could not send reseller request %s to %s: %s", request["id"], chat_id, exc)
+
+    async def cmd_requests(self, update: Update, context: Ctx) -> None:
+        requests = self.db.pending_reseller_requests()
+        if not requests:
+            await update.effective_message.reply_text("درخواست نمایندگی در انتظاری نیست. ✅")
+            return
+        for request in requests[:15]:
+            await self._send_reseller_request(context.bot, update.effective_chat.id, request)
+
+    async def _cb_reseller_request(self, update: Update, context: Ctx, rest: str) -> None:
+        query = update.callback_query
+        admin = query.from_user
+        what, request_id = rest.split(":")
+        if what not in ("ok", "no"):
+            raise ValueError(what)
+        approve = what == "ok"
+        if not self.db.decide_reseller_request(int(request_id), approve, admin.id):
+            await query.answer(T.RS_APPLY_DONE, show_alert=True)
+            return
+        await query.answer("✅" if approve else "❌")
+        request = self.db.get_reseller_request(int(request_id))
+        user = self.db.get_user(request["tg_id"])
+        by = admin.first_name or str(admin.id)
+        text = T.reseller_request(request, user)
+        await self._edit(query, T.reseller_request_decided(text, approve, by))
+        await self._tell_admins(context.bot, T.reseller_request_decided(text, approve, by), admin.id)
+        tg_id = request["tg_id"]
+        try:
+            if approve:
+                await context.bot.send_message(
+                    tg_id, T.reseller_welcome(self.cfg.brand), parse_mode=HTML, reply_markup=self.main_menu(tg_id)
+                )
+            else:
+                await context.bot.send_message(tg_id, T.RS_APPLY_REJECTED, reply_markup=self.main_menu(tg_id))
+        except Forbidden:
+            self.db.mark_blocked(tg_id)
+        except TelegramError as exc:
+            log.info("could not tell %s about their reseller request: %s", tg_id, exc)
+        if approve:
+            await self._set_reseller_menu(context.bot, tg_id, on=True)
 
     # ---- resellers: admin commands -------------------------------------------
     async def cmd_resellers(self, update: Update, context: Ctx) -> None:

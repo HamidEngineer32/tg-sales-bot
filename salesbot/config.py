@@ -86,6 +86,8 @@ class Config:
     # Resellers (added with /addreseller): deleting a subscription of theirs gives back the unused part
     # of what they last paid for it. False: nothing is given back.
     reseller_refund: bool = True
+    # Show users a "become a reseller" button; their requests come to the admins to approve or reject.
+    reseller_signup: bool = True
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -219,6 +221,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             wallet_enabled=_bool(get("WALLET_ENABLED", "true")),
             wallet_topups=wallet_topups,
             reseller_refund=_bool(get("RESELLER_REFUND", "true")),
+            reseller_signup=_bool(get("RESELLER_SIGNUP", "true")),
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc

@@ -305,3 +305,83 @@ def test_old_database_gets_the_reseller_columns(tmp_path):
     db = DB(str(path))
     assert db.get_plan(1)["reseller_price"] is None and db.reseller_plans() == []
     assert db.get_service(1)["reseller_id"] is None and len(db.user_services(1)) == 1
+
+
+OTHER_ADMIN = 112
+
+
+def test_user_asks_to_become_a_reseller_and_an_admin_approves():
+    async def scenario():
+        async with Harness(env={"ADMIN_IDS": f"{ADMIN},{OTHER_ADMIN}"}) as h:
+            for uid in (ADMIN, OTHER_ADMIN, USER):
+                await h.text(uid, "/start")
+            assert T.BTN_RS_APPLY in str(h.tg.sent("sendMessage", USER)[-1]["reply_markup"])
+            assert T.BTN_RS_APPLY not in str(h.tg.sent("sendMessage", ADMIN)[-1]["reply_markup"])  # staff: no
+
+            await h.text(USER, T.BTN_RS_APPLY)
+            assert "درخواست نمایندگی" in texts(h, USER)[-1]
+            await h.text(USER, "ab")
+            assert texts(h, USER)[-1] == T.RS_APPLY_BAD
+            await h.text(USER, "Telegram channel @myshop, about 50 customers <b>")
+            assert texts(h, USER)[-1] == T.RS_APPLY_SENT
+            [request] = h.db.pending_reseller_requests()
+            for admin in (ADMIN, OTHER_ADMIN):
+                card = h.tg.sent("sendMessage", admin)[-1]
+                assert "@myshop" in card["text"] and "&lt;b&gt;" in card["text"]
+                assert h.tg.buttons(card) == [f"rsa:ok:{request['id']}", f"rsa:no:{request['id']}"]
+
+            await h.text(USER, T.BTN_RS_APPLY)  # asking again while waiting
+            assert texts(h, USER)[-1] == T.RS_APPLY_PENDING
+            await h.press(USER, f"rsa:ok:{request['id']}")  # not an admin: ignored
+            assert not h.db.is_reseller(USER)
+
+            await h.press(ADMIN, f"rsa:ok:{request['id']}")
+            assert h.db.is_reseller(USER)
+            assert h.db.get_reseller_request(request["id"])["status"] == "approved"
+            assert "تأیید شد" in h.tg.sent("editMessageText", ADMIN)[-1]["text"]
+            assert "تأیید شد" in texts(h, OTHER_ADMIN)[-1]
+            welcome = h.tg.sent("sendMessage", USER)[-1]
+            assert "نماینده‌ی فروش" in welcome["text"] and T.BTN_RESELLER in str(welcome["reply_markup"])
+            assert T.BTN_RS_APPLY not in str(welcome["reply_markup"])
+            await h.press(OTHER_ADMIN, f"rsa:no:{request['id']}")  # too late: decided already
+            assert h.tg.calls[-1][1].get("text") == T.RS_APPLY_DONE and h.db.is_reseller(USER)
+
+            await h.text(USER, T.BTN_RS_APPLY)  # a reseller already: the panel
+            assert "پنل نمایندگی" in texts(h, USER)[-1]
+
+    run(scenario())
+
+
+def test_rejected_request_and_waiting_to_ask_again():
+    async def scenario():
+        async with Harness() as h:
+            for uid in (ADMIN, USER):
+                await h.text(uid, "/start")
+            await h.text(USER, T.BTN_RS_APPLY)
+            await h.text(USER, "I have friends who want it")
+            [request] = h.db.pending_reseller_requests()
+            await h.text(ADMIN, "/requests")
+            assert h.tg.buttons(h.tg.sent("sendMessage", ADMIN)[-1]) == [f"rsa:ok:{request['id']}", f"rsa:no:{request['id']}"]
+            await h.press(ADMIN, f"rsa:no:{request['id']}")
+            assert not h.db.is_reseller(USER) and texts(h, USER)[-1] == T.RS_APPLY_REJECTED
+            await h.text(ADMIN, "/requests")
+            assert texts(h, ADMIN)[-1] == "درخواست نمایندگی در انتظاری نیست. ✅"
+
+            await h.text(USER, T.BTN_RS_APPLY)
+            assert texts(h, USER)[-1] == T.rs_apply_wait(7)
+            h.db.conn.execute("UPDATE reseller_requests SET decided_at = decided_at - 8 * 86400")
+            await h.text(USER, T.BTN_RS_APPLY)
+            assert texts(h, USER)[-1].startswith("🤝")
+
+    run(scenario())
+
+
+def test_requests_can_be_turned_off():
+    async def scenario():
+        async with Harness(env={"RESELLER_SIGNUP": "false"}) as h:
+            await h.text(USER, "/start")
+            assert T.BTN_RS_APPLY not in str(h.tg.sent("sendMessage", USER)[-1]["reply_markup"])
+            await h.text(USER, T.BTN_RS_APPLY)  # an old keyboard
+            assert texts(h, USER)[-1] == T.RS_APPLY_OFF
+
+    run(scenario())

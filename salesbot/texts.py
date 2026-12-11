@@ -23,6 +23,7 @@ BTN_SUPPORT = "💬 پشتیبانی"
 BTN_ADMIN = "⚙️ مدیریت"
 BTN_WALLET = "👛 کیف پول"
 BTN_RESELLER = "💼 پنل نمایندگی"
+BTN_RS_APPLY = "🤝 درخواست نمایندگی"
 # Mini App: the button next to the message box, and the button under subscription messages
 MENU_BUTTON = "Open"
 BTN_OPEN_APP = "📱 باز کردن اپ"
@@ -103,6 +104,7 @@ ADMIN_HELP = (
     "/resellers  لیست نماینده‌ها با موجودی و فروششون\n"
     "/addreseller  آیدی [توضیح]: نماینده کردن یه کاربر\n"
     "/delreseller  آیدی: گرفتن پنل نمایندگی (اشتراک‌هایی که ساخته کار می‌کنن)\n"
+    "/requests  درخواست‌های نمایندگی در انتظار (کاربرها از دکمه‌ی «🤝 درخواست نمایندگی» می‌فرستن)\n"
     "قیمت نمایندگی هر پلن: <code>/editplan 3 عمده 120000</code> (۰ = به نماینده‌ها فروخته نمی‌شه)\n"
     "شارژ کیف پول نماینده: <code>/wallet @ali +500000</code>\n\n"
     "/cancel  لغو کار نیمه‌کاره"
@@ -858,6 +860,7 @@ ADMIN_COMMANDS = [
     ("inbounds", "ورودی‌های پنل"),
     ("resellers", "نماینده‌های فروش"),
     ("addreseller", "نماینده کردن یه کاربر"),
+    ("requests", "درخواست‌های نمایندگی"),
 ]
 
 
@@ -1335,6 +1338,22 @@ RS_NONE = "هنوز برای کسی اشتراک نساختی. از «➕ اشت
 RS_NO_MATCH = "مشتری‌ای با این اسم پیدا نشد."
 RS_PAUSED = "⏸ اشتراک غیرفعال شد. حجم و تاریخش سر جاشه و هر وقت بخوای دوباره فعالش می‌کنی."
 RS_RESUMED = "▶️ اشتراک دوباره فعال شد."
+RS_APPLY_WAIT_DAYS = 7  # after a rejection, how long before the user may ask again
+RS_APPLY_NOTE_MAX = 300
+RS_APPLY_ASK = (
+    "🤝 <b>درخواست نمایندگی فروش</b>\n\n"
+    "به‌عنوان نماینده، اشتراک‌ها رو با قیمت عمده از کیف پولت می‌خری و خودت به مشتری‌هات می‌فروشی. "
+    "ساختن، تمدید و مدیریت اشتراک مشتری‌ها از داخل همین ربات انجام می‌شه.\n\n"
+    "چند خط درباره‌ی خودت بنویس: از کجا مشتری داری (کانال، مغازه، دوستان…) و حدوداً چند تا مشتری. "
+    "اگه کانال یا آیدی پشتیبانی داری هم بنویس.\n\n"
+    "برای لغو /cancel رو بزن."
+)
+RS_APPLY_BAD = "لطفاً بین ۳ تا ۳۰۰ حرف درباره‌ی خودت بنویس. دوباره بفرست، یا برای لغو /cancel رو بزن."
+RS_APPLY_SENT = "✅ درخواستت برای مدیر فرستاده شد. بعد از بررسی، نتیجه رو همین‌جا بهت خبر می‌دیم."
+RS_APPLY_PENDING = "⏳ درخواست نمایندگیت فرستاده شده و منتظر بررسی مدیره. نتیجه رو همین‌جا بهت خبر می‌دیم."
+RS_APPLY_REJECTED = "متأسفانه درخواست نمایندگیت الان تأیید نشد. اگه سؤالی داری به پشتیبانی پیام بده."
+RS_APPLY_OFF = "فعلاً نماینده‌ی جدید نمی‌گیریم."
+RS_APPLY_DONE = "این درخواست قبلاً بررسی شده."
 RS_CREATED = "✅ ساخته شد. لینک و QR کد پایین‌تره."
 RS_STOPPED = "پنل نمایندگیت غیرفعال شد. اشتراک‌هایی که ساختی کار می‌کنن. برای سؤال به پشتیبانی پیام بده."
 BTN_RS_NEW = "➕ اشتراک جدید"
@@ -1479,6 +1498,25 @@ def resellers_text(rows: list[sqlite3.Row], refund: bool) -> str:
         "حذف اشتراک توسط نماینده: " + ("سهم استفاده‌نشده برمی‌گرده." if refund else "مبلغی برنمی‌گرده (RESELLER_REFUND=false)."),
     ]
     return "\n".join(lines)
+
+
+def rs_apply_wait(days_left: int) -> str:
+    return f"درخواست قبلیت تأیید نشد. {fa(days_left)} روز دیگه می‌تونی دوباره درخواست بدی."
+
+
+def reseller_request(request: sqlite3.Row, user: sqlite3.Row | None) -> str:
+    who = html.escape(person(user)) if user is not None else f"<code>{request['tg_id']}</code>"
+    return (
+        f"🤝 <b>درخواست نمایندگی #{fa(request['id'])}</b>\n\n"
+        f"👤 {who} | <code>{request['tg_id']}</code>\n\n"
+        f"📝 {html.escape(request['note'] or '—')}\n\n"
+        "با تأیید، همون لحظه نماینده می‌شه و پنل نمایندگی براش باز می‌شه."
+    )
+
+
+def reseller_request_decided(text: str, approved: bool, by: str) -> str:
+    verdict = f"✅ تأیید شد توسط {html.escape(by)}" if approved else f"❌ رد شد توسط {html.escape(by)}"
+    return f"{text}\n\n<b>{verdict}</b>"
 
 
 def reseller_added(user: sqlite3.Row) -> str:

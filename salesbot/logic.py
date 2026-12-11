@@ -82,6 +82,23 @@ def renewed_expiry(current: int, days: int, now: int) -> int:
     return current + add
 
 
+def refund_share(status: "ServiceStatus", days: int, paid: int, now: int) -> int:
+    """The unused part of `paid` for a subscription bought for `days`: by time or by traffic left, whichever
+    is less, rounded down to a thousand Toman. Nothing for one that is over; one paused by the reseller is
+    not over. `now` in milliseconds."""
+    expired = 0 < status.expiry <= now
+    depleted = status.total > 0 and status.used >= status.total
+    if expired or depleted or paid <= 0:
+        return 0
+    shares = []
+    if status.expiry > 0 and days > 0:
+        shares.append(min(1.0, max(0.0, (status.expiry - now) / (days * DAY_MS))))
+    if status.total > 0:
+        shares.append(min(1.0, (status.remaining or 0) / status.total))
+    share = min(shares) if shares else 1.0  # not started yet and unlimited: all of it
+    return int(paid * share) // 1000 * 1000
+
+
 def compute_status(traffic: dict, now: int) -> ServiceStatus:
     used = int(traffic.get("up") or 0) + int(traffic.get("down") or 0)
     total = int(traffic.get("total") or 0)
@@ -170,6 +187,8 @@ class Shop:
         label: str,
         trial: bool = False,
         comment: str | None = None,
+        reseller_id: int | None = None,
+        customer: str | None = None,
     ) -> sqlite3.Row:
         self._require_inbounds()
         email = f"{self.cfg.client_prefix}{tg_id}_{label}"
@@ -186,7 +205,9 @@ class Shop:
             "comment": comment or ("trial" if trial else f"order {label}"),
         }
         await self.panel.add_client(client, self.cfg.inbound_ids)
-        service_id = self.db.add_service(tg_id, email, sub_id, plan_id, is_trial=trial)
+        service_id = self.db.add_service(
+            tg_id, email, sub_id, plan_id, is_trial=trial, reseller_id=reseller_id, customer=customer
+        )
         return self.db.get_service(service_id)
 
     async def renew_service(
@@ -232,6 +253,90 @@ class Shop:
             self.db.finish_order(order_id, "cancelled", staff_id)
             raise
         self.db.finish_order(order_id, "approved", staff_id, service["id"])
+
+    # ---- resellers ---------------------------------------------------------
+    # A reseller pays from their wallet at the plan's reseller price; the subscription is made in their name
+    # (tg_id) and marked as theirs (reseller_id), with the name they gave their customer. If the panel
+    # fails, the order is rejected and the money goes straight back into the wallet.
+    async def resell(self, reseller_id: int, plan: sqlite3.Row, customer: str) -> sqlite3.Row:
+        if plan["reseller_price"] is None or not plan["active"]:
+            raise ShopError("این پلن برای نماینده‌ها فروشی نیست.")
+        self._require_inbounds()
+        order_id = self.db.start_resale(reseller_id, plan, "resell")
+        if order_id is None:
+            raise ShopError("موجودی کیف پولت برای این پلن کافی نیست.")
+        try:
+            service = await self.create_service(
+                reseller_id,
+                float(plan["gb"]),
+                int(plan["days"]),
+                plan["id"],
+                label=str(order_id),
+                comment=f"reseller {reseller_id}: {customer}",
+                reseller_id=reseller_id,
+                customer=customer,
+            )
+        except Exception:
+            self._undo_resale(order_id)
+            raise
+        self.db.finish_order(order_id, "approved", None, service["id"])
+        return service
+
+    async def resell_renew(self, reseller_id: int, service: sqlite3.Row, plan: sqlite3.Row) -> None:
+        if service["reseller_id"] != reseller_id or not service["active"]:
+            raise ShopError("این اشتراک مال تو نیست.")
+        if plan["reseller_price"] is None or not plan["active"]:
+            raise ShopError("این پلن برای نماینده‌ها فروشی نیست.")
+        order_id = self.db.start_resale(reseller_id, plan, "resell_renew", service["id"])
+        if order_id is None:
+            raise ShopError("موجودی کیف پولت برای این پلن کافی نیست.")
+        try:
+            await self.renew_service(service, plan)
+        except Exception:
+            self._undo_resale(order_id)
+            raise
+        self.db.finish_order(order_id, "approved", None, service["id"])
+
+    def _undo_resale(self, order_id: int) -> None:
+        self.db.finish_order(order_id, "rejected", None)
+        if self.db.refund_to_balance(order_id, None) is None:
+            log.error("reseller order %s failed and its payment could not be given back", order_id)
+
+    async def resale_refund(self, service: sqlite3.Row) -> int:
+        """What deleting a reseller's subscription gives back: the share of what they last paid for it that
+        is still unused, by time or by traffic, whichever is less, rounded down to a thousand Toman."""
+        if not self.cfg.reseller_refund:
+            return 0
+        last = self.db.last_resale(service["id"])
+        if last is None or int(last["final_price"]) <= 0:
+            return 0
+        try:
+            status = await self.status(service)
+        except PanelError as exc:
+            if "not found" in str(exc).lower():  # deleted in the panel by hand: nothing left to give back
+                return 0
+            raise
+        return refund_share(status, int(last["days"] or 0), int(last["final_price"]), now_ms())
+
+    async def delete_resale(self, reseller_id: int, service: sqlite3.Row) -> tuple[int, int]:
+        """Delete a reseller's subscription from the panel and give back its unused part.
+        Returns (amount given back, wallet after it)."""
+        if service["reseller_id"] != reseller_id or not service["active"]:
+            raise ShopError("این اشتراک مال تو نیست.")
+        refund = await self.resale_refund(service)
+        try:
+            await self.panel.delete_client(service["email"])
+        except PanelError as exc:
+            if "not found" not in str(exc).lower():  # already deleted in the panel by hand
+                raise
+        balance = self.db.close_resale(service["id"], reseller_id, refund)
+        if balance is None:
+            raise ShopError("این اشتراک قبلاً حذف شده.")
+        return refund, balance
+
+    async def set_enabled(self, service: sqlite3.Row, enabled: bool) -> None:
+        """Pause a subscription or start it again, keeping its traffic and expiry."""
+        await self.panel.update_client(service["email"], {"enable": enabled})
 
     async def apply_ip_limit(self) -> tuple[int, int, int]:
         """Give every subscription without a device limit the configured one.

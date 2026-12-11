@@ -96,5 +96,9 @@ class Panel:
             raise PanelError(f"no traffic record for {email}")
         return obj
 
+    async def delete_client(self, email: str) -> Any:
+        """Remove a client from the panel completely (record, inbounds and traffic)."""
+        return await self._call("POST", f"panel/api/clients/del/{self._email(email)}")
+
     async def reset_traffic(self, email: str) -> Any:
         return await self._call("POST", f"panel/api/clients/resetTraffic/{self._email(email)}")

@@ -76,6 +76,7 @@ class FakeTelegram(BaseRequest):
 class FakePanel:
     def __init__(self):
         self.clients = {}
+        self.deleted = []
         self.fail = False
 
     async def add_client(self, client, inbound_ids):
@@ -91,12 +92,20 @@ class FakePanel:
     async def reset_traffic(self, email):
         pass
 
+    async def delete_client(self, email):
+        if email not in self.clients:
+            raise PanelError("panel error: record not found")
+        del self.clients[email]
+        self.deleted.append(email)
+
     async def update_client(self, email, changes, record=None):
         self.clients[email].update(changes)
 
     async def traffic(self, email):
+        if email not in self.clients:
+            raise PanelError("panel error: record not found")
         c = self.clients[email]
-        return {"up": GB, "down": 0, "total": c["totalGB"], "expiryTime": c["expiryTime"], "enable": True}
+        return {"up": GB, "down": 0, "total": c["totalGB"], "expiryTime": c["expiryTime"], "enable": c.get("enable", True)}
 
     async def list_inbounds(self):
         return [{"id": 1, "remark": "S1-reality", "port": 8443, "enable": True}]

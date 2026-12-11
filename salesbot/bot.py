@@ -116,7 +116,7 @@ def parse_plan_value(field: str, raw: str) -> float | int | str | None:
         if field == "days":
             days = int(text)
             return days if 0 < days <= 3650 else None
-        if field == "price":
+        if field in ("price", "reseller_price"):
             price = int(text.replace(",", "").replace("٬", ""))
             return price if price >= 0 else None
     except ValueError:
@@ -176,6 +176,7 @@ class SalesBot:
         }
         for name, handler in user_commands.items():
             app.add_handler(CommandHandler(name, self._user_command(handler), filters=private))
+        app.add_handler(CommandHandler("reseller", self._reseller_only(self.reseller_panel), filters=private))
         staff_commands = {
             "admin": self.cmd_admin,
             "pending": self.cmd_pending,
@@ -203,6 +204,9 @@ class SalesBot:
             "ads": self.cmd_ads,
             "usdtrate": self.cmd_usdtrate,
             "trialoffer": self.cmd_trialoffer,
+            "resellers": self.cmd_resellers,
+            "addreseller": self.cmd_addreseller,
+            "delreseller": self.cmd_delreseller,
         }
         for name, handler in admin_commands.items():
             app.add_handler(CommandHandler(name, self._admin_only(handler), filters=private))
@@ -240,14 +244,16 @@ class SalesBot:
     async def _set_profile(self, bot: Bot) -> None:
         """Description, short description and command menus (users, reviewers, admins) in Telegram."""
         referral = self.cfg.referral_percent > 0
-        shown = {"trial": self.cfg.trial_enabled, "wallet": self.cfg.wallet_enabled}
-        hidden = {name for name, on in shown.items() if not on}
-        user_menu = [(c, d) for c, d in T.USER_COMMANDS if c not in hidden]
+        user_menu = self._user_menu()
         steps = [
             ("description", bot.set_my_description(T.bot_description(self.cfg.brand, self.cfg.trial_enabled, referral))),
             ("short description", bot.set_my_short_description(T.bot_short_description(self.cfg.brand))),
             ("user commands", bot.set_my_commands(self._commands(user_menu), scope=BotCommandScopeDefault())),
         ]
+        for reseller in self.db.reseller_ids():
+            if not self.cfg.is_staff(reseller):
+                menu = self._commands(T.RESELLER_COMMANDS + user_menu)
+                steps.append((f"commands of {reseller}", bot.set_my_commands(menu, scope=BotCommandScopeChat(reseller))))
         for reviewer in sorted(self.cfg.reviewer_ids - self.cfg.admin_ids):
             menu = self._commands(T.REVIEWER_COMMANDS + user_menu)
             steps.append((f"commands of {reviewer}", bot.set_my_commands(menu, scope=BotCommandScopeChat(reviewer))))
@@ -259,6 +265,10 @@ class SalesBot:
                 await call
             except TelegramError as exc:  # e.g. a staff member who never started the bot
                 log.info("could not set the bot's %s: %s", what, exc)
+
+    def _user_menu(self) -> list[tuple[str, str]]:
+        shown = {"trial": self.cfg.trial_enabled, "wallet": self.cfg.wallet_enabled}
+        return [(c, d) for c, d in T.USER_COMMANDS if shown.get(c, True)]
 
     @staticmethod
     def _commands(menu: list[tuple[str, str]]) -> list[BotCommand]:
@@ -316,6 +326,15 @@ class SalesBot:
 
         return wrapped
 
+    def _reseller_only(self, handler):
+        async def wrapped(update: Update, context: Ctx) -> None:
+            if update.effective_user and self.db.is_reseller(update.effective_user.id):
+                self._track(update)
+                context.user_data.pop("state", None)
+                await handler(update, context)
+
+        return wrapped
+
     def _staff_only(self, handler):
         async def wrapped(update: Update, context: Ctx) -> None:
             if update.effective_user and self.cfg.is_staff(update.effective_user.id):
@@ -329,6 +348,8 @@ class SalesBot:
         extras = [T.BTN_WALLET] * self.cfg.wallet_enabled + [T.BTN_TRIAL] * self.cfg.trial_enabled + [T.BTN_REF]
         rows += [extras[i : i + 2] for i in range(0, len(extras), 2)]
         rows.append([T.BTN_GUIDE, T.BTN_SUPPORT])
+        if self.db.is_reseller(tg_id):
+            rows.append([T.BTN_RESELLER])
         if self.cfg.is_staff(tg_id):
             rows.append([T.BTN_ADMIN])
         return ReplyKeyboardMarkup([[KeyboardButton(t) for t in row] for row in rows], resize_keyboard=True)
@@ -402,7 +423,9 @@ class SalesBot:
 
     def _own_service(self, service_id: int, tg_id: int) -> sqlite3.Row | None:
         service = self.db.get_service(service_id)
-        return service if service is not None and service["tg_id"] == tg_id and service["active"] else None
+        if service is None or service["tg_id"] != tg_id or not service["active"] or service["reseller_id"] is not None:
+            return None  # a reseller's customers' subscriptions are handled in the reseller panel only
+        return service
 
     # ---- user entry points -------------------------------------------------
     async def start(self, update: Update, context: Ctx) -> None:
@@ -460,8 +483,18 @@ class SalesBot:
             routes[T.BTN_WALLET] = self.wallet
         if self.cfg.is_staff(user_id):
             routes[T.BTN_ADMIN] = self.cmd_admin
+        reseller = self.db.is_reseller(user_id)
+        if reseller:
+            routes[T.BTN_RESELLER] = self.reseller_panel
         handler = routes.get(text)
         state = context.user_data.get("state")
+        if handler is None and state == "rs_name" and reseller:
+            await self._rs_name(update, context, text)
+            return
+        if handler is None and state == "rs_find" and reseller:
+            context.user_data.pop("state", None)
+            await self._rs_send_list(context.bot, user_id, 0, query=text[: T.RESELLER_NAME_MAX])
+            return
         if handler is None and state == "topup":
             await self._topup_amount(update, context, text)
             return
@@ -478,7 +511,7 @@ class SalesBot:
         if handler is None:
             await update.message.reply_text(T.UNKNOWN, reply_markup=self.main_menu(user_id))
             return
-        if text != T.BTN_ADMIN and not await self._require_member(update, context):
+        if text not in (T.BTN_ADMIN, T.BTN_RESELLER) and not await self._require_member(update, context):
             return
         await handler(update, context)
 
@@ -631,6 +664,8 @@ class SalesBot:
                 await self._cb_servers(update, context)
             elif action == "bc" and self.cfg.is_admin(user_id):
                 await self._cb_broadcast(update, context, rest)
+            elif action == "rs" and self.db.is_reseller(user_id):
+                await self._cb_reseller(update, context, rest)
             else:
                 await query.answer()
         except ValueError:
@@ -1200,6 +1235,7 @@ class SalesBot:
             [
                 [(T.PLAN_FIELD_BUTTONS["gb"], f"pef:{pid}:gb"), (T.PLAN_FIELD_BUTTONS["price"], f"pef:{pid}:price")],
                 [(T.PLAN_FIELD_BUTTONS["days"], f"pef:{pid}:days"), (T.PLAN_FIELD_BUTTONS["title"], f"pef:{pid}:title")],
+                [(T.PLAN_FIELD_BUTTONS["reseller_price"], f"pef:{pid}:reseller_price")],
                 [(toggle, f"pet:{pid}"), ("✖️ بستن", "pex")],
             ]
         )
@@ -1576,6 +1612,322 @@ class SalesBot:
         await self._edit(query, T.staff_done(link, delivered))
         await self._tell_admins(bot, T.audit_renew(self._who(staff), who, plan), staff.id)
 
+    # ---- resellers -----------------------------------------------------------
+    # A reseller (added by an admin with /addreseller) makes subscriptions for customers of their own, paid
+    # from their wallet at the plans' reseller prices, and renews, pauses or deletes them. Every button is
+    # "rs:<what>[:<args>]", and every one is checked against the reseller who pressed it.
+    def _rs_service(self, service_id: int, reseller_id: int) -> sqlite3.Row | None:
+        service = self.db.get_service(service_id)
+        if service is None or not service["active"] or service["reseller_id"] != reseller_id:
+            return None
+        return service
+
+    def _rs_home_markup(self) -> InlineKeyboardMarkup:
+        rows = [[(T.BTN_RS_NEW, "rs:new"), (T.BTN_RS_LIST, "rs:list:0")], [(T.BTN_RS_FIND, "rs:find")]]
+        if self.cfg.wallet_enabled:
+            rows[1].append((T.BTN_RS_TOPUP, "rs:topup"))
+        return inline(rows)
+
+    async def reseller_panel(self, update: Update, context: Ctx) -> None:
+        user_id = update.effective_user.id
+        text = T.reseller_panel(self.db.balance(user_id), self.db.reseller_stats(user_id))
+        await update.effective_message.reply_text(text, parse_mode=HTML, reply_markup=self._rs_home_markup())
+
+    async def _rs_send_plans(self, bot: Bot, chat_id: int, service: sqlite3.Row | None = None) -> None:
+        plans = self.db.reseller_plans()
+        if not plans:
+            await bot.send_message(chat_id, T.RS_NO_PLANS)
+            return
+        if service is None:
+            rows = [[(T.reseller_plan_button(p), f"rs:np:{p['id']}")] for p in plans]
+            text = T.reseller_choose_plan()
+        else:
+            rows = [[(T.reseller_plan_button(p), f"rs:rp:{service['id']}:{p['id']}")] for p in plans]
+            text = T.reseller_choose_plan(service["customer"] or "—")
+        await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=inline(rows + [[("❌ انصراف", "rs:x")]]))
+
+    async def _rs_name(self, update: Update, context: Ctx, text: str) -> None:
+        """The customer's name, typed after choosing a plan for a new subscription."""
+        user_id = update.effective_user.id
+        name = " ".join(text.split())
+        plan = self.db.get_plan(context.user_data.get("rs_plan") or 0)
+        if plan is None or plan["reseller_price"] is None or not plan["active"]:
+            context.user_data.pop("state", None)
+            await update.message.reply_text(T.PLAN_GONE)
+            return
+        if not 0 < len(name) <= T.RESELLER_NAME_MAX:
+            await update.message.reply_text(T.RS_BAD_NAME)  # still waiting for a name
+            return
+        context.user_data.pop("state", None)
+        context.user_data["rs_customer"] = name
+        balance = self.db.balance(user_id)
+        if balance >= int(plan["reseller_price"]):
+            rows = [[("✅ بساز", f"rs:ok:{plan['id']}"), ("❌ انصراف", "rs:x")]]
+        else:
+            rows = [[(T.BTN_RS_TOPUP, "rs:topup")]] if self.cfg.wallet_enabled else []
+            rows.append([("❌ انصراف", "rs:x")])
+        await update.message.reply_text(T.reseller_confirm(name, plan, balance), parse_mode=HTML, reply_markup=inline(rows))
+
+    async def _rs_send_list(self, bot: Bot, chat_id: int, page: int, query: str = "") -> None:
+        reseller_id = chat_id
+        total = self.db.reseller_service_count(reseller_id)
+        if total == 0:
+            await bot.send_message(chat_id, T.RS_NONE)
+            return
+        page = max(0, page)
+        services = self.db.reseller_services(reseller_id, page * T.RESELLER_PAGE, T.RESELLER_PAGE, query)
+        if query and not services:
+            await bot.send_message(chat_id, T.RS_NO_MATCH)
+            return
+        rows = [[(f"👤 {s['customer'] or '—'}", f"rs:s:{s['id']}")] for s in services]
+        if not query:
+            nav = []
+            if page > 0:
+                nav.append(("◀️ قبلی", f"rs:list:{page - 1}"))
+            if (page + 1) * T.RESELLER_PAGE < total:
+                nav.append(("بعدی ▶️", f"rs:list:{page + 1}"))
+            if nav:
+                rows.append(nav)
+        await bot.send_message(chat_id, T.reseller_list(services, total, page, query), parse_mode=HTML, reply_markup=inline(rows))
+
+    async def _rs_send_card(self, bot: Bot, chat_id: int, service: sqlite3.Row) -> None:
+        plan = self.db.get_plan(service["plan_id"]) if service["plan_id"] else None
+        try:
+            status = await self.shop.status(service)
+        except PanelError as exc:
+            log.info("status of %s failed: %s", service["email"], exc)
+            status = None
+        sid = service["id"]
+        pause = ("▶️ فعال کن", f"rs:on:{sid}") if status is not None and not status.enabled else ("⏸ غیرفعال کن", f"rs:off:{sid}")
+        rows = [
+            [("🔗 لینک و QR", f"rs:link:{sid}"), ("🔄 تمدید", f"rs:ren:{sid}")],
+            [pause, ("🗑 حذف", f"rs:del:{sid}")],
+            [(T.BTN_RS_LIST, "rs:list:0")],
+        ]
+        text = T.reseller_service(service, T.plan_title(plan, service), status)
+        await bot.send_message(chat_id, text, parse_mode=HTML, reply_markup=inline(rows))
+
+    async def _rs_send_link(self, bot: Bot, chat_id: int, service: sqlite3.Row, text: str) -> None:
+        """The link and QR code, for the reseller to pass on (no Mini App button: that one is theirs)."""
+        await bot.send_message(chat_id, text, parse_mode=HTML, disable_web_page_preview=True)
+        try:
+            await bot.send_photo(chat_id, qr_png(self.shop.sub_link(service)), caption=T.QR_CAPTION)
+        except Exception:
+            log.exception("could not send QR code")
+
+    async def _cb_reseller(self, update: Update, context: Ctx, rest: str) -> None:
+        query = update.callback_query
+        bot = context.bot
+        uid = query.from_user.id
+        what, *args = rest.split(":")
+        if what == "x":
+            for key in ("state", "rs_plan", "rs_customer"):
+                context.user_data.pop(key, None)
+            await query.answer()
+            await self._edit(query, T.CANCELLED)
+            return
+        if what == "topup":
+            await query.answer()
+            await self.wallet(update, context)
+            return
+        if what == "new":
+            await query.answer()
+            await self._rs_send_plans(bot, uid)
+            return
+        if what == "np":
+            plan = self.db.get_plan(int(args[0]))
+            if plan is None or plan["reseller_price"] is None or not plan["active"]:
+                await query.answer(T.PLAN_GONE, show_alert=True)
+                return
+            context.user_data["state"] = "rs_name"
+            context.user_data["rs_plan"] = plan["id"]
+            await query.answer()
+            await query.message.reply_text(T.RS_ASK_NAME, parse_mode=HTML)
+            return
+        if what == "ok":
+            await self._rs_create(query, context, int(args[0]))
+            return
+        if what == "list":
+            await query.answer()
+            await self._rs_send_list(bot, uid, int(args[0]))
+            return
+        if what == "find":
+            context.user_data["state"] = "rs_find"
+            await query.answer()
+            await query.message.reply_text(T.RS_ASK_FIND)
+            return
+
+        # the rest act on one subscription of the reseller's
+        service = self._rs_service(int(args[0]), uid)
+        if service is None:
+            await query.answer(T.RS_NOT_FOUND, show_alert=True)
+            return
+        customer = service["customer"] or "—"
+        if what == "s":
+            await query.answer()
+            await self._rs_send_card(bot, uid, service)
+        elif what == "link":
+            await query.answer()
+            text = f"👤 <b>{html.escape(customer)}</b>\n🔗 لینک اشتراک (برای کپی روش بزن):\n<code>{html.escape(self.shop.sub_link(service))}</code>"
+            await self._rs_send_link(bot, uid, service, text)
+        elif what == "ren":
+            await query.answer()
+            await self._rs_send_plans(bot, uid, service)
+        elif what == "rp":
+            plan = self.db.get_plan(int(args[1]))
+            if plan is None or plan["reseller_price"] is None or not plan["active"]:
+                await query.answer(T.PLAN_GONE, show_alert=True)
+                return
+            balance = self.db.balance(uid)
+            await query.answer()
+            if balance >= int(plan["reseller_price"]):
+                rows = [[("✅ تمدید کن", f"rs:rok:{service['id']}:{plan['id']}"), ("❌ انصراف", "rs:x")]]
+            else:
+                rows = ([[(T.BTN_RS_TOPUP, "rs:topup")]] if self.cfg.wallet_enabled else []) + [[("❌ انصراف", "rs:x")]]
+            await self._edit(query, T.reseller_confirm(customer, plan, balance, renew=True), inline(rows))
+        elif what == "rok":
+            await self._rs_renew(query, context, service, int(args[1]))
+        elif what in ("on", "off"):
+            await query.answer(T.WORKING)
+            try:
+                await self.shop.set_enabled(service, what == "on")
+            except PanelError as exc:
+                log.error("reseller %s could not %s %s: %s", uid, what, service["email"], exc)
+                await query.message.reply_text(T.TEMP_ERROR)
+                return
+            await query.message.reply_text(T.RS_RESUMED if what == "on" else T.RS_PAUSED)
+            await self._rs_send_card(bot, uid, service)
+        elif what == "del":
+            try:
+                refund = await self.shop.resale_refund(service)
+            except PanelError as exc:
+                log.error("refund of %s could not be worked out: %s", service["email"], exc)
+                await query.answer(T.TEMP_ERROR, show_alert=True)
+                return
+            await query.answer()
+            rows = [[("🗑 آره، حذف کن", f"rs:dok:{service['id']}"), ("❌ انصراف", "rs:x")]]
+            await bot.send_message(uid, T.reseller_delete_confirm(customer, refund), parse_mode=HTML, reply_markup=inline(rows))
+        elif what == "dok":
+            if not self._claim(query):
+                await query.answer(T.STAFF_DONE_ALREADY, show_alert=True)
+                return
+            await query.answer(T.WORKING)
+            try:
+                refund, balance = await self.shop.delete_resale(uid, service)
+            except (ShopError, PanelError) as exc:
+                (log.error if isinstance(exc, PanelError) else log.info)("reseller %s could not delete %s: %s", uid, service["email"], exc)
+                self._done.discard((query.message.chat_id, query.message.message_id))
+                await query.message.reply_text(str(exc) if isinstance(exc, ShopError) else T.TEMP_ERROR)
+                return
+            await self._edit(query, T.reseller_deleted(customer, refund, balance))
+        else:
+            raise ValueError(what)
+
+    async def _rs_create(self, query, context: Ctx, plan_id: int) -> None:
+        uid = query.from_user.id
+        customer = context.user_data.get("rs_customer")
+        if not customer or context.user_data.get("rs_plan") != plan_id:
+            await query.answer(T.RS_EXPIRED, show_alert=True)
+            return
+        plan = self.db.get_plan(plan_id)
+        if plan is None:
+            await query.answer(T.PLAN_GONE, show_alert=True)
+            return
+        if not self._claim(query):
+            await query.answer(T.STAFF_DONE_ALREADY, show_alert=True)
+            return
+        await query.answer(T.WORKING)
+        try:
+            service = await self.shop.resell(uid, plan, customer)
+        except (ShopError, PanelError) as exc:
+            (log.error if isinstance(exc, PanelError) else log.info)("reseller %s could not make a subscription: %s", uid, exc)
+            self._done.discard((query.message.chat_id, query.message.message_id))
+            await query.message.reply_text(T.reseller_error(str(exc) if isinstance(exc, ShopError) else T.TEMP_ERROR), parse_mode=HTML)
+            return
+        context.user_data.pop("rs_plan", None)
+        context.user_data.pop("rs_customer", None)
+        await self._edit(query, T.RS_CREATED)
+        text = T.reseller_ready(customer, plan, self.shop.sub_link(service), self.db.balance(uid), devices=self.cfg.ip_limit)
+        await self._rs_send_link(context.bot, uid, service, text)
+
+    async def _rs_renew(self, query, context: Ctx, service: sqlite3.Row, plan_id: int) -> None:
+        uid = query.from_user.id
+        plan = self.db.get_plan(plan_id)
+        if plan is None:
+            await query.answer(T.PLAN_GONE, show_alert=True)
+            return
+        if not self._claim(query):
+            await query.answer(T.STAFF_DONE_ALREADY, show_alert=True)
+            return
+        await query.answer(T.WORKING)
+        try:
+            await self.shop.resell_renew(uid, service, plan)
+        except (ShopError, PanelError) as exc:
+            (log.error if isinstance(exc, PanelError) else log.info)("reseller %s could not renew %s: %s", uid, service["email"], exc)
+            self._done.discard((query.message.chat_id, query.message.message_id))
+            await query.message.reply_text(T.reseller_error(str(exc) if isinstance(exc, ShopError) else T.TEMP_ERROR), parse_mode=HTML)
+            return
+        text = T.reseller_ready(
+            service["customer"] or "—", plan, self.shop.sub_link(service), self.db.balance(uid), renewed=True,
+            devices=self.cfg.ip_limit,
+        )
+        await self._edit(query, text)
+
+    # ---- resellers: admin commands -------------------------------------------
+    async def cmd_resellers(self, update: Update, context: Ctx) -> None:
+        text = T.resellers_text(self.db.list_resellers(), self.cfg.reseller_refund)
+        await update.effective_message.reply_text(text, parse_mode=HTML)
+
+    async def _set_reseller_menu(self, bot: Bot, tg_id: int, on: bool) -> None:
+        if self.cfg.is_staff(tg_id):
+            return  # staff keep their own menu
+        try:
+            if on:
+                menu = self._commands(T.RESELLER_COMMANDS + self._user_menu())
+                await bot.set_my_commands(menu, scope=BotCommandScopeChat(tg_id))
+            else:
+                await bot.delete_my_commands(scope=BotCommandScopeChat(tg_id))
+        except TelegramError as exc:
+            log.info("could not set the commands of %s: %s", tg_id, exc)
+
+    async def cmd_addreseller(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if not context.args:
+            await message.reply_text(T.RESELLERS_USAGE, parse_mode=HTML)
+            return
+        user = self.db.find_user(en_digits(context.args[0]))
+        if user is None:
+            await message.reply_text(T.WALLET_NO_USER)
+            return
+        note = " ".join(context.args[1:])[:100] or None
+        self.db.add_reseller(user["tg_id"], note, update.effective_user.id)
+        await message.reply_text(T.reseller_added(user), parse_mode=HTML)
+        try:
+            await context.bot.send_message(
+                user["tg_id"], T.reseller_welcome(self.cfg.brand), parse_mode=HTML, reply_markup=self.main_menu(user["tg_id"])
+            )
+        except Forbidden:
+            self.db.mark_blocked(user["tg_id"])
+        except TelegramError as exc:
+            log.info("could not tell %s they are a reseller: %s", user["tg_id"], exc)
+        await self._set_reseller_menu(context.bot, user["tg_id"], on=True)
+
+    async def cmd_delreseller(self, update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if not context.args:
+            await message.reply_text(T.RESELLERS_USAGE, parse_mode=HTML)
+            return
+        user = self.db.find_user(en_digits(context.args[0]))
+        if user is None or not self.db.remove_reseller(user["tg_id"]):
+            await message.reply_text("این کاربر نماینده نیست.")
+            return
+        await message.reply_text(f"✅ پنل نمایندگی {html.escape(T.person(user))} گرفته شد. اشتراک‌هایی که ساخته کار می‌کنن.")
+        try:
+            await context.bot.send_message(user["tg_id"], T.RS_STOPPED, reply_markup=self.main_menu(user["tg_id"]))
+        except TelegramError as exc:
+            log.info("could not tell %s they are no longer a reseller: %s", user["tg_id"], exc)
+        await self._set_reseller_menu(context.bot, user["tg_id"], on=False)
+
     async def cmd_adlink(self, update: Update, context: Ctx) -> None:
         name = (context.args[0] if context.args else "").lower()
         if not AD_LINK.fullmatch(f"ad_{name}"):
@@ -1718,8 +2070,8 @@ class SalesBot:
 
     async def _send_reminders(self, app: Application) -> None:
         for service in self.db.active_services():
-            if service["is_trial"]:
-                continue
+            if service["is_trial"] or service["reseller_id"] is not None:
+                continue  # trials have their own follow-up; resellers look after their customers themselves
             try:
                 status = await self.shop.status(service)
             except PanelError as exc:

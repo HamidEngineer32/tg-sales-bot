@@ -22,6 +22,7 @@ BTN_GUIDE = "📚 آموزش اتصال"
 BTN_SUPPORT = "💬 پشتیبانی"
 BTN_ADMIN = "⚙️ مدیریت"
 BTN_WALLET = "👛 کیف پول"
+BTN_RESELLER = "💼 پنل نمایندگی"
 # Mini App: the button next to the message box, and the button under subscription messages
 MENU_BUTTON = "Open"
 BTN_OPEN_APP = "📱 باز کردن اپ"
@@ -97,7 +98,13 @@ ADMIN_HELP = (
     "/ads  [روز]: هر لینک تبلیغ چند نفر و چقدر فروش آورده\n"
     "/usdtrate  قیمت هر تتر به تومان، برای پرداخت با تتر (۰ = خاموش)\n"
     "/trialoffer  درصد [ساعت]: کد تخفیف اولین خرید برای کسی که اکانت تستش داره تموم می‌شه (۰ = خاموش)\n"
-    "/wallet  آیدی [+مبلغ یا -مبلغ] [توضیح]: دیدن کیف پول یه مشتری، یا شارژ و کم کردنش به‌صورت دستی\n"
+    "/wallet  آیدی [+مبلغ یا -مبلغ] [توضیح]: دیدن کیف پول یه مشتری، یا شارژ و کم کردنش به‌صورت دستی\n\n"
+    "<b>نماینده‌های فروش:</b>\n"
+    "/resellers  لیست نماینده‌ها با موجودی و فروششون\n"
+    "/addreseller  آیدی [توضیح]: نماینده کردن یه کاربر\n"
+    "/delreseller  آیدی: گرفتن پنل نمایندگی (اشتراک‌هایی که ساخته کار می‌کنن)\n"
+    "قیمت نمایندگی هر پلن: <code>/editplan 3 عمده 120000</code> (۰ = به نماینده‌ها فروخته نمی‌شه)\n"
+    "شارژ کیف پول نماینده: <code>/wallet @ali +500000</code>\n\n"
     "/cancel  لغو کار نیمه‌کاره"
 )
 REVIEWER_HELP = (
@@ -555,24 +562,30 @@ def plans_text(plans: list[sqlite3.Row]) -> str:
     for p in plans:
         status = "" if p["active"] else " (غیرفعال)"
         lines.append(
-            f"#{p['id']}: {html.escape(p['title'])} | {fmt_gb(float(p['gb']))} | {fa(p['days'])} روز | {toman(p['price'])} تومان{status}"
+            f"#{p['id']}: {html.escape(p['title'])} | {fmt_gb(float(p['gb']))} | {fa(p['days'])} روز | {toman(p['price'])} تومان"
+            + (f" | 💼 {toman(p['reseller_price'])}" if p["reseller_price"] is not None else "")
+            + status
         )
     lines += ["", "✏️ برای ویرایش، دکمه‌ی همون پلن رو بزن."]
     return "\n".join(lines)
 
 
 # ---- plan editor (admins) ----------------------------------------------------------------------
-PLAN_FIELD_BUTTONS = {"gb": "📊 حجم", "price": "💰 قیمت", "days": "⏳ مدت", "title": "✏️ عنوان"}
+PLAN_FIELD_BUTTONS = {
+    "gb": "📊 حجم", "price": "💰 قیمت", "days": "⏳ مدت", "title": "✏️ عنوان", "reseller_price": "💼 قیمت نمایندگی",
+}
 # words accepted in "/editplan 3 حجم 60 قیمت 180000"
 PLAN_FIELD_WORDS = {
     "حجم": "gb", "گیگ": "gb", "gb": "gb",
     "قیمت": "price", "price": "price",
     "مدت": "days", "روز": "days", "days": "days",
+    "عمده": "reseller_price", "نماینده": "reseller_price", "نمایندگی": "reseller_price", "reseller": "reseller_price",
 }
 EDITPLAN_USAGE = (
     "فرمت درست:\n"
     "<code>/editplan شماره</code>  ویرایش با دکمه\n"
-    "<code>/editplan شماره حجم 60 قیمت 180000</code>  ویرایش سریع (حجم، مدت یا قیمت)\n\n"
+    "<code>/editplan شماره حجم 60 قیمت 180000</code>  ویرایش سریع (حجم، مدت، قیمت یا عمده)\n"
+    "<code>/editplan شماره عمده 120000</code>  قیمت برای نماینده‌ها (۰ = به نماینده‌ها فروخته نمی‌شه)\n\n"
     "شماره‌ی پلن‌ها رو با /plans ببین."
 )
 PLAN_NOT_FOUND = "پلنی با این شماره نیست. شماره‌ها رو با /plans ببین."
@@ -592,6 +605,7 @@ def plan_editor(plan: sqlite3.Row) -> str:
         f"📊 حجم: {fmt_gb(float(plan['gb']))}\n"
         f"⏳ مدت: {fa(plan['days'])} روز\n"
         f"💰 قیمت: {toman(int(plan['price']))} تومان\n"
+        f"💼 قیمت نمایندگی: {reseller_price_text(plan)}\n"
         f"وضعیت: {state}\n\n"
         "تغییرها روی اشتراک‌های فروخته‌شده اثر ندارن، و سفارش‌هایی که قبلاً ثبت شدن با همون چیزی که مشتری دیده انجام می‌شن.\n\n"
         "چی رو عوض کنم؟"
@@ -604,12 +618,14 @@ def plan_ask(plan: sqlite3.Row, field: str) -> str:
         "price": f"{toman(int(plan['price']))} تومان",
         "days": f"{fa(plan['days'])} روز",
         "title": html.escape(plan["title"]),
+        "reseller_price": reseller_price_text(plan),
     }[field]
     ask = {
         "gb": "حجم جدید رو به گیگ بفرست، مثلاً <code>60</code>",
         "price": "قیمت جدید رو به تومان بفرست، مثلاً <code>180000</code>",
         "days": "مدت جدید رو به روز بفرست، مثلاً <code>30</code>",
         "title": "عنوان جدید رو بفرست",
+        "reseller_price": "قیمت این پلن برای نماینده‌ها رو به تومان بفرست، مثلاً <code>120000</code> (۰ یعنی به نماینده‌ها فروخته نمی‌شه)",
     }[field]
     return f"✏️ پلن #{fa(plan['id'])}: {ask}.\nالان: {current}\n\nبرای لغو /cancel رو بزن."
 
@@ -632,6 +648,8 @@ ORDER_KINDS = {
     "topup": "شارژ کیف پول",
     "manual": "دستی",
     "manual_renew": "تمدید دستی",
+    "resell": "فروش نمایندگی",
+    "resell_renew": "تمدید نمایندگی",
 }
 ORDER_STATES = {
     "draft": "پیش‌نویس",
@@ -816,6 +834,7 @@ REVIEWER_COMMANDS = [
     ("user", "اشتراک‌ها و سفارش‌های یه کاربر"),
     ("give", "ساخت اشتراک دستی"),
 ]
+RESELLER_COMMANDS = [("reseller", "پنل نمایندگی")]
 ADMIN_COMMANDS = [
     ("admin", "راهنمای مدیریت"),
     ("stats", "آمار فروش"),
@@ -837,6 +856,8 @@ ADMIN_COMMANDS = [
     ("usdtrate", "نرخ تتر برای پرداخت با تتر"),
     ("trialoffer", "تخفیف اولین خرید بعد از اکانت تست"),
     ("inbounds", "ورودی‌های پنل"),
+    ("resellers", "نماینده‌های فروش"),
+    ("addreseller", "نماینده کردن یه کاربر"),
 ]
 
 
@@ -1294,4 +1315,175 @@ def relay_traffic_soon(usage: Usage) -> str:
     return (
         f"⚠️ <b>ترافیک سرور ایرانی {_traffic_days(usage.days_left)} دیگه تموم می‌شه</b>\n"
         f"مصرف‌شده: {_traffic_used(usage)}، با مصرف روزی حدود {_gigs(usage.per_day)} گیگ.\n\n" + RELAY_TRAFFIC_ACTION
+    )
+
+
+# ---- resellers ----------------------------------------------------------------------------------
+RESELLER_PAGE = 10  # customers per page of the list
+RESELLER_NAME_MAX = 32
+RS_ASK_NAME = (
+    "✏️ اسم مشتری رو بفرست (حداکثر ۳۲ حرف)، مثلاً <code>علی رضایی</code> یا شماره‌ش.\n"
+    "این اسم فقط برای خودته که مشتری‌هات رو از هم تشخیص بدی.\n\n"
+    "برای لغو /cancel رو بزن."
+)
+RS_BAD_NAME = "اسم باید بین ۱ تا ۳۲ حرف باشه. دوباره بفرست، یا برای لغو /cancel رو بزن."
+RS_ASK_FIND = "🔎 اسم (یا بخشی از اسم) مشتری رو بفرست.\nبرای لغو /cancel رو بزن."
+RS_NO_PLANS = "فعلاً پلنی برای نماینده‌ها تعریف نشده. به مدیر پیام بده."
+RS_NOT_FOUND = "این اشتراک پیدا نشد یا حذف شده."
+RS_EXPIRED = "این مرحله منقضی شده. دوباره از «💼 پنل نمایندگی» شروع کن."
+RS_NONE = "هنوز برای کسی اشتراک نساختی. از «➕ اشتراک جدید» شروع کن."
+RS_NO_MATCH = "مشتری‌ای با این اسم پیدا نشد."
+RS_PAUSED = "⏸ اشتراک غیرفعال شد. حجم و تاریخش سر جاشه و هر وقت بخوای دوباره فعالش می‌کنی."
+RS_RESUMED = "▶️ اشتراک دوباره فعال شد."
+RS_CREATED = "✅ ساخته شد. لینک و QR کد پایین‌تره."
+RS_STOPPED = "پنل نمایندگیت غیرفعال شد. اشتراک‌هایی که ساختی کار می‌کنن. برای سؤال به پشتیبانی پیام بده."
+BTN_RS_NEW = "➕ اشتراک جدید"
+BTN_RS_LIST = "👥 مشتری‌های من"
+BTN_RS_FIND = "🔎 جستجو"
+BTN_RS_TOPUP = "👛 شارژ کیف پول"
+RESELLERS_USAGE = (
+    "فرمت درست:\n"
+    "<code>/addreseller آیدی [توضیح]</code>  نماینده کردن\n"
+    "<code>/delreseller آیدی</code>  گرفتن پنل نمایندگی\n\n"
+    "آیدی، آیدی عددی یا @یوزرنیمه و طرف باید یه بار ربات رو استارت کرده باشه."
+)
+
+
+def reseller_price_text(plan: sqlite3.Row) -> str:
+    price = plan["reseller_price"]
+    return f"{toman(int(price))} تومان" if price is not None else "به نماینده‌ها فروخته نمی‌شه"
+
+
+def reseller_plan_button(plan: sqlite3.Row) -> str:
+    return f"{plan['title']} | {toman(plan['reseller_price'])} تومان"
+
+
+def reseller_panel(balance: int, s: dict[str, int]) -> str:
+    return (
+        "💼 <b>پنل نمایندگی</b>\n\n"
+        f"👛 موجودی کیف پول: <b>{toman(balance)} تومان</b>\n"
+        f"👥 اشتراک‌های فعال مشتری‌هات: {fa(s['services'])}\n"
+        f"📈 ۳۰ روز اخیر: {fa(s['sold_30d'])} فروش و تمدید، {toman(s['spent_30d'])} تومان\n"
+        f"📊 از اول: {fa(s['sold'])} فروش و تمدید، {toman(s['spent'])} تومان\n\n"
+        "هزینه‌ی هر اشتراک با قیمت نمایندگی از کیف پولت کم می‌شه. لینک اشتراک رو برای مشتریت بفرست."
+    )
+
+
+def reseller_choose_plan(renew_of: str | None = None) -> str:
+    if renew_of:
+        return f"🔄 تمدید اشتراک <b>{html.escape(renew_of)}</b>\nبا کدوم پلن؟ حجم دوباره پر می‌شه و روزهای پلن اضافه می‌شه."
+    return "➕ <b>اشتراک جدید</b>\nیه پلن انتخاب کن (قیمت‌ها قیمت نمایندگی‌ان):"
+
+
+def reseller_confirm(customer: str, plan: sqlite3.Row, balance: int, renew: bool = False) -> str:
+    price = int(plan["reseller_price"])
+    head = "🔄 <b>تمدید اشتراک</b>" if renew else "🧾 <b>اشتراک جدید</b>"
+    lines = [
+        head,
+        "",
+        f"👤 مشتری: <b>{html.escape(customer)}</b>",
+        f"📦 پلن: {html.escape(plan['title'])}",
+        f"📊 حجم: {fmt_gb(float(plan['gb']))}",
+        f"⏳ مدت: {fa(plan['days'])} روز" + ("" if renew else "، از اولین اتصال"),
+        f"💰 قیمت: <b>{toman(price)} تومان</b>",
+        f"👛 موجودی: {toman(balance)} تومان",
+    ]
+    if balance < price:
+        lines += ["", f"⚠️ موجودیت {toman(price - balance)} تومان کمه. اول کیف پولت رو شارژ کن."]
+    return "\n".join(lines)
+
+
+def reseller_ready(customer: str, plan: sqlite3.Row, link: str, balance: int, renewed: bool = False, devices: int = 0) -> str:
+    head = "✅ اشتراک تمدید شد!" if renewed else "✅ اشتراک ساخته شد!"
+    lines = [
+        head,
+        "",
+        f"👤 مشتری: <b>{html.escape(customer)}</b>",
+        f"📦 پلن: {html.escape(plan['title'])} | {fmt_gb(float(plan['gb']))} | {fa(plan['days'])} روز",
+    ]
+    if devices > 0:
+        lines.append(devices_line(devices))
+    lines += [
+        f"👛 موجودی جدید: {toman(balance)} تومان",
+        "",
+        "🔗 لینک اشتراک (برای کپی روش بزن و برای مشتری بفرست):",
+        f"<code>{html.escape(link)}</code>",
+    ]
+    return "\n".join(lines)
+
+
+def reseller_list(services: list[sqlite3.Row], total: int, page: int, query: str = "") -> str:
+    if query:
+        head = f"🔎 نتیجه‌ی جستجوی «{html.escape(query)}»:"
+    else:
+        pages = max(1, -(-total // RESELLER_PAGE))
+        head = f"👥 <b>مشتری‌های تو</b> ({fa(total)} اشتراک فعال) | صفحه‌ی {fa(page + 1)} از {fa(pages)}"
+    return head + "\nروی هر کدوم بزن تا حجم و تاریخش رو ببینی و تمدید یا حذفش کنی."
+
+
+def reseller_service(service: sqlite3.Row, title: str, st: ServiceStatus | None) -> str:
+    name = html.escape(service["customer"] or "—")
+    if st is None:
+        return f"👤 <b>{name}</b>\n" + service_unavailable(title)
+    text = f"👤 <b>{name}</b>\n" + service_info(title, st)
+    if not st.enabled:
+        text += "\n⏸ <b>غیرفعال شده</b> (با «▶️ فعال کن» دوباره وصل می‌شه)"
+    return text
+
+
+def reseller_delete_confirm(customer: str, refund: int) -> str:
+    back = (
+        f"💰 {toman(refund)} تومان (سهم استفاده‌نشده از آخرین خرید یا تمدید) به کیف پولت برمی‌گرده."
+        if refund > 0
+        else "💰 مبلغی به کیف پولت برنمی‌گرده."
+    )
+    return (
+        f"🗑 اشتراک <b>{html.escape(customer)}</b> برای همیشه حذف بشه؟\n"
+        "مشتری دیگه وصل نمی‌شه و این کار برگشت نداره.\n\n" + back
+    )
+
+
+def reseller_deleted(customer: str, refund: int, balance: int) -> str:
+    back = f"\n💰 {toman(refund)} تومان به کیف پولت برگشت." if refund > 0 else ""
+    return f"🗑 اشتراک <b>{html.escape(customer)}</b> حذف شد.{back}\n👛 موجودی: {toman(balance)} تومان"
+
+
+def reseller_error(error: str) -> str:
+    return f"⚠️ انجام نشد و پولی از کیف پولت کم نشد.\n{html.escape(error)}"
+
+
+def reseller_welcome(brand: str) -> str:
+    return (
+        f"🎉 از این به بعد نماینده‌ی فروش <b>{html.escape(brand)}</b> هستی!\n\n"
+        "از دکمه‌ی «💼 پنل نمایندگی» (یا /reseller) برای مشتری‌هات اشتراک بساز، تمدید کن و مدیریتشون کن. "
+        "هزینه‌ها با قیمت نمایندگی از کیف پولت کم می‌شه، پس اول کیف پولت رو شارژ کن."
+    )
+
+
+def resellers_text(rows: list[sqlite3.Row], refund: bool) -> str:
+    if not rows:
+        return "هنوز نماینده‌ای نداری. با <code>/addreseller آیدی</code> یکی اضافه کن.\n\n" + RESELLERS_USAGE
+    lines = ["💼 <b>نماینده‌های فروش</b>", ""]
+    for r in rows:
+        name = html.escape(r["first_name"] or str(r["tg_id"]))
+        handle = f"@{html.escape(r['username'])}" if r["username"] else f"<code>{r['tg_id']}</code>"
+        note = f" | {html.escape(r['note'])}" if r["note"] else ""
+        lines.append(f"• {name} ({handle}){note}")
+        lines.append(
+            f"   👛 {toman(r['balance'])} تومان | 👥 {fa(r['services'])} اشتراک | "
+            f"۳۰ روز: {fa(r['sold_30d'])} فروش، {toman(r['spent_30d'])} تومان"
+        )
+    lines += [
+        "",
+        "شارژ کیف پول نماینده: <code>/wallet آیدی +مبلغ</code>",
+        "حذف اشتراک توسط نماینده: " + ("سهم استفاده‌نشده برمی‌گرده." if refund else "مبلغی برنمی‌گرده (RESELLER_REFUND=false)."),
+    ]
+    return "\n".join(lines)
+
+
+def reseller_added(user: sqlite3.Row) -> str:
+    return (
+        f"✅ {html.escape(person(user))} نماینده شد و بهش خبر دادیم.\n\n"
+        "• قیمت نمایندگی پلن‌ها رو با <code>/editplan شماره عمده قیمت</code> بذار؛ پلن بدون قیمت نمایندگی بهش نشون داده نمی‌شه.\n"
+        f"• کیف پولش رو با <code>/wallet {user['tg_id']} +مبلغ</code> شارژ کن، یا خودش از «👛 شارژ کیف پول» شارژ کنه."
     )

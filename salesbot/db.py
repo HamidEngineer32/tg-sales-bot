@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS plans (
     gb      REAL NOT NULL,
     days    INTEGER NOT NULL,
     price   INTEGER NOT NULL,
-    active  INTEGER NOT NULL DEFAULT 1
+    active  INTEGER NOT NULL DEFAULT 1,
+    reseller_price INTEGER                -- what resellers pay; NULL = not sold to resellers
 );
 CREATE TABLE IF NOT EXISTS orders (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -63,7 +64,9 @@ CREATE TABLE IF NOT EXISTS services (
     is_trial     INTEGER NOT NULL DEFAULT 0,
     active       INTEGER NOT NULL DEFAULT 1,
     created_at   INTEGER NOT NULL,
-    reminded_at  INTEGER NOT NULL DEFAULT 0
+    reminded_at  INTEGER NOT NULL DEFAULT 0,
+    reseller_id  INTEGER,                      -- made by this reseller for a customer of theirs (tg_id is theirs too)
+    customer     TEXT                          -- the reseller's name for that customer
 );
 CREATE TABLE IF NOT EXISTS discount_codes (
     code        TEXT PRIMARY KEY,
@@ -115,6 +118,13 @@ CREATE TABLE IF NOT EXISTS balance_log (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_balance_log_tg ON balance_log(tg_id);
+CREATE TABLE IF NOT EXISTS resellers (
+    tg_id       INTEGER PRIMARY KEY,            -- sellers who make subscriptions for their own customers,
+    note        TEXT,                           -- paid from their wallet at the plans' reseller prices
+    active      INTEGER NOT NULL DEFAULT 1,
+    added_by    INTEGER,
+    created_at  INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key         TEXT PRIMARY KEY,               -- values the admins change from Telegram, e.g. the USDT rate
     value       TEXT NOT NULL,
@@ -127,6 +137,10 @@ CREATE INDEX IF NOT EXISTS idx_services_tg ON services(tg_id);
 
 def _now() -> int:
     return int(time.time())
+
+
+class _Short(Exception):
+    """A wallet did not hold a price: rolls the transaction back."""
 
 
 class DB:
@@ -152,11 +166,15 @@ class DB:
             ("orders", "usdt_tx", "TEXT"),
             ("orders", "reminded_at", "INTEGER"),
             ("users", "balance", "INTEGER NOT NULL DEFAULT 0"),
+            ("plans", "reseller_price", "INTEGER"),
+            ("services", "reseller_id", "INTEGER"),
+            ("services", "customer", "TEXT"),
         )
         for table, column, kind in added:
             columns = {row["name"] for row in self.conn.execute(f"PRAGMA table_info({table})")}
             if column not in columns:
                 self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_services_reseller ON services(reseller_id)")
 
     def dump_bytes(self) -> bytes:
         """A consistent copy of the whole database as an SQLite file image (for backups)."""
@@ -272,8 +290,10 @@ class DB:
         self._run("UPDATE plans SET active = ? WHERE id = ?", (int(active), plan_id))
 
     def update_plan(self, plan_id: int, field: str, value: object) -> None:
-        if field not in {"title", "gb", "days", "price"}:
+        if field not in {"title", "gb", "days", "price", "reseller_price"}:
             raise ValueError(f"not a plan field: {field}")
+        if field == "reseller_price" and not value:
+            value = None  # 0: not sold to resellers
         self._run(f"UPDATE plans SET {field} = ? WHERE id = ?", (value, plan_id))
 
     # ---- orders ------------------------------------------------------------
@@ -533,17 +553,30 @@ class DB:
         return self._all("SELECT * FROM balance_log WHERE tg_id = ? ORDER BY id DESC LIMIT ?", (tg_id, limit))
 
     # ---- services ----------------------------------------------------------
-    def add_service(self, tg_id: int, email: str, sub_id: str, plan_id: int | None, is_trial: bool) -> int:
+    def add_service(
+        self,
+        tg_id: int,
+        email: str,
+        sub_id: str,
+        plan_id: int | None,
+        is_trial: bool,
+        reseller_id: int | None = None,
+        customer: str | None = None,
+    ) -> int:
         return self._run(
-            "INSERT INTO services (tg_id, email, sub_id, plan_id, is_trial, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-            (tg_id, email, sub_id, plan_id, int(is_trial), _now()),
+            "INSERT INTO services (tg_id, email, sub_id, plan_id, is_trial, created_at, reseller_id, customer)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (tg_id, email, sub_id, plan_id, int(is_trial), _now(), reseller_id, customer),
         ).lastrowid
 
     def get_service(self, service_id: int) -> sqlite3.Row | None:
         return self._one("SELECT * FROM services WHERE id = ?", (service_id,))
 
     def user_services(self, tg_id: int) -> list[sqlite3.Row]:
-        return self._all("SELECT * FROM services WHERE tg_id = ? AND active = 1 ORDER BY id", (tg_id,))
+        """The user's own subscriptions; not the ones a reseller made for their customers."""
+        return self._all(
+            "SELECT * FROM services WHERE tg_id = ? AND active = 1 AND reseller_id IS NULL ORDER BY id", (tg_id,)
+        )
 
     def recent_services(self, limit: int) -> list[sqlite3.Row]:
         """The newest active subscriptions, paid ones first."""
@@ -567,6 +600,121 @@ class DB:
 
     def set_reminded(self, service_id: int) -> None:
         self._run("UPDATE services SET reminded_at = ? WHERE id = ?", (_now(), service_id))
+
+    # ---- resellers -----------------------------------------------------------
+    def add_reseller(self, tg_id: int, note: str | None, added_by: int) -> None:
+        """Make a user a reseller, or one again. A note given replaces the old one."""
+        self._run(
+            "INSERT INTO resellers (tg_id, note, added_by, created_at) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(tg_id) DO UPDATE SET active = 1, note = COALESCE(excluded.note, note)",
+            (tg_id, note, added_by, _now()),
+        )
+
+    def remove_reseller(self, tg_id: int) -> bool:
+        return self._run("UPDATE resellers SET active = 0 WHERE tg_id = ? AND active = 1", (tg_id,)).rowcount == 1
+
+    def is_reseller(self, tg_id: int) -> bool:
+        return self._one("SELECT 1 FROM resellers WHERE tg_id = ? AND active = 1", (tg_id,)) is not None
+
+    def reseller_ids(self) -> list[int]:
+        return [row["tg_id"] for row in self._all("SELECT tg_id FROM resellers WHERE active = 1 ORDER BY tg_id")]
+
+    def list_resellers(self) -> list[sqlite3.Row]:
+        """Active resellers with their wallet, live subscriptions and the last 30 days' sales."""
+        return self._all(
+            """
+            SELECT r.tg_id, r.note, u.username, u.first_name, COALESCE(u.balance, 0) AS balance,
+                   (SELECT COUNT(*) FROM services s WHERE s.reseller_id = r.tg_id AND s.active = 1) AS services,
+                   (SELECT COUNT(*) FROM orders o WHERE o.tg_id = r.tg_id AND o.status = 'approved'
+                    AND o.kind IN ('resell', 'resell_renew') AND o.decided_at >= ?) AS sold_30d,
+                   (SELECT COALESCE(SUM(o.final_price), 0) FROM orders o WHERE o.tg_id = r.tg_id
+                    AND o.status = 'approved' AND o.kind IN ('resell', 'resell_renew') AND o.decided_at >= ?) AS spent_30d
+            FROM resellers r LEFT JOIN users u ON u.tg_id = r.tg_id
+            WHERE r.active = 1
+            ORDER BY spent_30d DESC, r.tg_id
+            """,
+            (_now() - 30 * 86400, _now() - 30 * 86400),
+        )
+
+    def reseller_plans(self) -> list[sqlite3.Row]:
+        """Active plans with a reseller price."""
+        return self._all("SELECT * FROM plans WHERE active = 1 AND reseller_price IS NOT NULL ORDER BY reseller_price, id")
+
+    def reseller_services(self, reseller_id: int, offset: int = 0, limit: int = 10, query: str = "") -> list[sqlite3.Row]:
+        """A reseller's live subscriptions, newest first; with `query`, those whose customer name holds it."""
+        return self._all(
+            "SELECT * FROM services WHERE reseller_id = ? AND active = 1 AND instr(lower(customer), lower(?)) > 0"
+            " ORDER BY id DESC LIMIT ? OFFSET ?",
+            (reseller_id, query, limit, offset),
+        )
+
+    def reseller_service_count(self, reseller_id: int) -> int:
+        return self._one(
+            "SELECT COUNT(*) AS n FROM services WHERE reseller_id = ? AND active = 1", (reseller_id,)
+        )["n"]
+
+    def reseller_stats(self, reseller_id: int) -> dict[str, int]:
+        def sales(since: int) -> sqlite3.Row:
+            return self._one(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(final_price), 0) AS spent FROM orders WHERE tg_id = ?"
+                " AND status = 'approved' AND kind IN ('resell', 'resell_renew') AND decided_at >= ?",
+                (reseller_id, since),
+            )
+
+        month, total = sales(_now() - 30 * 86400), sales(0)
+        return {
+            "services": self.reseller_service_count(reseller_id),
+            "sold_30d": month["n"],
+            "spent_30d": month["spent"],
+            "sold": total["n"],
+            "spent": total["spent"],
+        }
+
+    def start_resale(
+        self, reseller_id: int, plan: sqlite3.Row, kind: str, service_id: int | None = None
+    ) -> int | None:
+        """Open an order of a reseller ('resell' or 'resell_renew') at the plan's reseller price and pay it
+        from their wallet: both or neither. Returns the order id, or None if the wallet does not hold the price."""
+        price = int(plan["reseller_price"])
+        try:
+            with self._transaction():
+                order_id = self._run(
+                    "INSERT INTO orders (tg_id, plan_id, kind, service_id, price, final_price, gb, days, status,"
+                    " pay_method, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'processing', 'wallet', ?)",
+                    (reseller_id, plan["id"], kind, service_id, price, price, float(plan["gb"]), int(plan["days"]), _now()),
+                ).lastrowid
+                if price > 0 and self._move_balance(reseller_id, -price, "payment", order_id) is None:
+                    raise _Short  # rolls the order back too
+        except _Short:
+            return None
+        return order_id
+
+    def last_resale(self, service_id: int) -> sqlite3.Row | None:
+        """The last order that bought or renewed a reseller's subscription."""
+        return self._one(
+            "SELECT * FROM orders WHERE service_id = ? AND status = 'approved' AND kind IN ('resell', 'resell_renew')"
+            " ORDER BY id DESC LIMIT 1",
+            (service_id,),
+        )
+
+    def close_resale(self, service_id: int, reseller_id: int, refund: int) -> int | None:
+        """A reseller deleted a subscription of theirs: it stops being theirs, and `refund` goes back into their
+        wallet, both or neither and once. Returns the wallet after it, or None if it was not theirs or is gone."""
+        with self._transaction():
+            closed = self._run(
+                "UPDATE services SET active = 0 WHERE id = ? AND reseller_id = ? AND active = 1", (service_id, reseller_id)
+            ).rowcount
+            if closed != 1:
+                return None
+            if refund <= 0:
+                return self.balance(reseller_id)
+            last = self.last_resale(service_id)
+            balance = self._move_balance(
+                reseller_id, refund, "refund", last["id"] if last else None, note=f"deleted subscription {service_id}"
+            )
+            if balance is None:
+                raise RuntimeError("reseller's wallet is missing")
+            return balance
 
     # ---- discount codes ----------------------------------------------------
     def add_code(

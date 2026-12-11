@@ -83,6 +83,9 @@ class Config:
     # The wallet: customers top it up (card or USDT) and pay for subscriptions from it at once.
     wallet_enabled: bool = True
     wallet_topups: tuple[int, ...] = (100_000, 200_000, 500_000, 1_000_000)  # the amounts offered, in Toman
+    # Resellers (added with /addreseller): deleting a subscription of theirs gives back the unused part
+    # of what they last paid for it. False: nothing is given back.
+    reseller_refund: bool = True
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -215,6 +218,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
             order_reminder_minutes=order_reminder_minutes,
             wallet_enabled=_bool(get("WALLET_ENABLED", "true")),
             wallet_topups=wallet_topups,
+            reseller_refund=_bool(get("RESELLER_REFUND", "true")),
         )
     except ValueError as exc:
         raise ConfigError(f"invalid number in .env: {exc}") from exc
